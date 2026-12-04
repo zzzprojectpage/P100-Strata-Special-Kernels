@@ -157,7 +157,7 @@ inline bool use_down(const NativeExpertLayout& L) { return on() && takes_down(L)
 
 inline std::size_t gu_smem_bytes(int64_t n_embd, int gu_type) {
     const std::size_t nb32 = (std::size_t) (n_embd / 32);
-    const std::size_t ncm = (gu_type == 14) ? 3u : 4u;
+    const std::size_t ncm = (gu_type == 14 && n_embd > 2048) ? 3u : 4u;
     const std::size_t act_b = ncm * nb32 * 64u;                  // 32 int16 = 64 B per q8_1 block (0 padding)
     const std::size_t sd_b  = ncm * nb32 * sizeof(__half);       // lossless fp16 scales from block_q8_1::ds.x
     const std::size_t ss_b  = (gu_type == 20) ? 0u : (ncm * (gu_type == 14 ? 2u * nb32 : nb32) * sizeof(int16_t));
@@ -204,11 +204,12 @@ __device__ __forceinline__ void eval_kq_row(const uint8_t* row, const uint4* sx_
             const float dsa0 = d * float(__ldg(sc)),     dsa1 = d * float(__ldg(sc + 1));
             const float dsb0 = d * float(__ldg(sc + 4)), dsb1 = d * float(__ldg(sc + 5));
             const int sh_a = 2 * p, sh_b = 2 * p + 4;
-            int s0[NC], s1[NC];
+            int s[NC];
+            // Split i=0..1 and i=2..3 into two sequential passes sharing s[NC] so live register count stays <= 85 at NCM=4 (3 CTAs/SM, 0 spills).
 #pragma unroll
-            for (int j = 0; j < NC; ++j) { s0[j] = 0; s1[j] = 0; }
+            for (int j = 0; j < NC; ++j) s[j] = 0;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 2; ++i) {
                 const uint32_t l0 = ql[2 * i],     h0 = qh[2 * i];
                 const uint32_t l1 = ql[2 * i + 1], h1 = qh[2 * i + 1];
                 const uint32_t w0 = (l0 & 0x000F000Fu)        | (((h0 >> sh_a)       & 0x00030003u) << 4);
@@ -219,19 +220,38 @@ __device__ __forceinline__ void eval_kq_row(const uint8_t* row, const uint4* sx_
 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
                     const uint4 xv = sx_u4[std::size_t(j) * col_u4 + slot];
-                    if (i < 2) s0[j] = xmad4(w0, w1, w2, w3, xv, s0[j]);
-                    else       s1[j] = xmad4(w0, w1, w2, w3, xv, s1[j]);
+                    s[j] = xmad4(w0, w1, w2, w3, xv, s[j]);
                 }
             }
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
-                const int16_t* sj = ss16 + j * ss_stride + 2 * lb32a;
-                const float va = fmaf(dsa0, float(s0[j] - 32 * int(sj[0])), dsa1 * float(s1[j] - 32 * int(sj[1])));
-                acc[j] = fmaf(__half2float(sd_h[j * nb32 + lb32a]), va, acc[j]);
-                s0[j] = 0; s1[j] = 0;
+                const float sd = __half2float(sd_h[j * nb32 + lb32a]);
+                acc[j] = fmaf(sd * dsa0, float(s[j] - 32 * int(ss16[j * ss_stride + 2 * lb32a])), acc[j]);
+                s[j] = 0;
             }
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 2; i < 4; ++i) {
+                const uint32_t l0 = ql[2 * i],     h0 = qh[2 * i];
+                const uint32_t l1 = ql[2 * i + 1], h1 = qh[2 * i + 1];
+                const uint32_t w0 = (l0 & 0x000F000Fu)        | (((h0 >> sh_a)       & 0x00030003u) << 4);
+                const uint32_t w1 = ((l0 >> 8) & 0x000F000Fu) | (((h0 >> (sh_a + 8)) & 0x00030003u) << 4);
+                const uint32_t w2 = (l1 & 0x000F000Fu)        | (((h1 >> sh_a)       & 0x00030003u) << 4);
+                const uint32_t w3 = ((l1 >> 8) & 0x000F000Fu) | (((h1 >> (sh_a + 8)) & 0x00030003u) << 4);
+                const int slot = swz_u4_idx<14>(lb32a, i);
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    const uint4 xv = sx_u4[std::size_t(j) * col_u4 + slot];
+                    s[j] = xmad4(w0, w1, w2, w3, xv, s[j]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const float sd = __half2float(sd_h[j * nb32 + lb32a]);
+                acc[j] = fmaf(sd * dsa1, float(s[j] - 32 * int(ss16[j * ss_stride + 2 * lb32a + 1])), acc[j]);
+                s[j] = 0;
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
                 const uint32_t l0 = ql[2 * i],     h0 = qh[2 * i];
                 const uint32_t l1 = ql[2 * i + 1], h1 = qh[2 * i + 1];
                 const uint32_t w0 = ((l0 >> 4) & 0x000F000Fu)  | (((h0 >> sh_b)       & 0x00030003u) << 4);
@@ -242,15 +262,34 @@ __device__ __forceinline__ void eval_kq_row(const uint8_t* row, const uint4* sx_
 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
                     const uint4 xv = sx_u4[std::size_t(j) * col_u4 + slot];
-                    if (i < 2) s0[j] = xmad4(w0, w1, w2, w3, xv, s0[j]);
-                    else       s1[j] = xmad4(w0, w1, w2, w3, xv, s1[j]);
+                    s[j] = xmad4(w0, w1, w2, w3, xv, s[j]);
                 }
             }
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
-                const int16_t* sj = ss16 + j * ss_stride + 2 * lb32b;
-                const float vb = fmaf(dsb0, float(s0[j] - 32 * int(sj[0])), dsb1 * float(s1[j] - 32 * int(sj[1])));
-                acc[j] = fmaf(__half2float(sd_h[j * nb32 + lb32b]), vb, acc[j]);
+                const float sd = __half2float(sd_h[j * nb32 + lb32b]);
+                acc[j] = fmaf(sd * dsb0, float(s[j] - 32 * int(ss16[j * ss_stride + 2 * lb32b])), acc[j]);
+                s[j] = 0;
+            }
+#pragma unroll
+            for (int i = 2; i < 4; ++i) {
+                const uint32_t l0 = ql[2 * i],     h0 = qh[2 * i];
+                const uint32_t l1 = ql[2 * i + 1], h1 = qh[2 * i + 1];
+                const uint32_t w0 = ((l0 >> 4) & 0x000F000Fu)  | (((h0 >> sh_b)       & 0x00030003u) << 4);
+                const uint32_t w1 = ((l0 >> 12) & 0x000F000Fu) | (((h0 >> (sh_b + 8)) & 0x00030003u) << 4);
+                const uint32_t w2 = ((l1 >> 4) & 0x000F000Fu)  | (((h1 >> sh_b)       & 0x00030003u) << 4);
+                const uint32_t w3 = ((l1 >> 12) & 0x000F000Fu) | (((h1 >> (sh_b + 8)) & 0x00030003u) << 4);
+                const int slot = swz_u4_idx<14>(lb32b, i);
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    const uint4 xv = sx_u4[std::size_t(j) * col_u4 + slot];
+                    s[j] = xmad4(w0, w1, w2, w3, xv, s[j]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const float sd = __half2float(sd_h[j * nb32 + lb32b]);
+                acc[j] = fmaf(sd * dsb1, float(s[j] - 32 * int(ss16[j * ss_stride + 2 * lb32b + 1])), acc[j]);
             }
         } else {   // Q5_K (13) or Q4_K (12)
             const int4 hd = __ldg(reinterpret_cast<const int4*>(blk));
@@ -389,7 +428,7 @@ __device__ __forceinline__ void eval_iq4nl_row(const uint8_t* row, const uint4* 
 
 // Fused gate + up + SwiGLU + q8_1 kernel for Q4_K (12), Q5_K (13), Q6_K (14), IQ4_NL (20).
 // Grid-stride over groups supports both VRAM-resident and PCIe-streamed calls.
-template<int TG, bool FUSED>
+template<int TG, bool FUSED, int NCM = GuCfg<TG>::NCM>
 __global__ void __launch_bounds__(THREADS, GuCfg<TG>::MIN_BLKS)
 gu_kernel_xmad(const unsigned long long* __restrict__ grp_ptr,
                const int32_t* __restrict__ grp_start,
@@ -398,7 +437,6 @@ gu_kernel_xmad(const unsigned long long* __restrict__ grp_ptr,
                const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                block_q8_1* __restrict__ hq, float* __restrict__ gate,
                float* __restrict__ up) {
-    constexpr int NCM = GuCfg<TG>::NCM;
     extern __shared__ uint4 kqe_smem[];
 
     const int ng = *n_groups;
@@ -498,9 +536,12 @@ gu_kernel_xmad(const unsigned long long* __restrict__ grp_ptr,
             __syncthreads();
             float* res = reinterpret_cast<float*>(kqe_smem);
             if (li == 0) {
-                for (int j = 0; j < cn; ++j) {
-                    res[j * (2 * RH) + rl]      = g_res[j];
-                    res[j * (2 * RH) + RH + rl] = u_res[j];
+#pragma unroll
+                for (int j = 0; j < NCM; ++j) {
+                    if (j < cn) {
+                        res[j * (2 * RH) + rl]      = g_res[j];
+                        res[j * (2 * RH) + RH + rl] = u_res[j];
+                    }
                 }
             }
             __syncthreads();
@@ -538,7 +579,10 @@ inline void launch_gu(const NativeExpertLayout& L, long long grid_groups, cudaSt
     const std::size_t sh = gu_smem_bytes(L.n_embd, L.gu_type);
     switch (L.gu_type) {
         case 13: gu_kernel_xmad<13, FUSED><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, gate, up); break;
-        case 14: gu_kernel_xmad<14, FUSED><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, gate, up); break;
+        case 14:
+            if (L.n_embd <= 2048) gu_kernel_xmad<14, FUSED, 4><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, gate, up);
+            else                  gu_kernel_xmad<14, FUSED, 3><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, gate, up);
+            break;
         case 20: gu_kernel_xmad<20, FUSED><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, gate, up); break;
         default: gu_kernel_xmad<12, FUSED><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, gate, up); break;
     }
@@ -615,8 +659,9 @@ down_kq_kernel_xmad(const unsigned long long* __restrict__ grp_ptr,
                     default: eval_kq_row<TD, 4, NCM>(row, sx_u4, sd_h, ss16, nb32, nu, col_u4, ss_stride, li, res); break;
                 }
                 if (li == 0 && live) {
-                    for (int j = 0; j < cn; ++j)
-                        out[std::size_t(ent_dst[c0 + j]) * L.n_embd + r] = res[j];
+#pragma unroll
+                    for (int j = 0; j < NCM; ++j)
+                        if (j < cn) out[std::size_t(ent_dst[c0 + j]) * L.n_embd + r] = res[j];
                 }
             }
         }

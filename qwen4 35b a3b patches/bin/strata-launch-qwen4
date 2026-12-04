@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Portable launcher for Strata 0.2.25 Qwen4-35B-A3B under llama-swap or standalone.
+# Portable launcher for Strata 0.2.25 Qwen4-35B-A3B (UD-Q4_K_XL or UD-Q6_K_XL) under llama-swap or standalone.
 # Usage: strata-launch-qwen4 <config.json> <port>
 # Optional env overrides:
-#   STRATA_QWEN4_DIR   (default: directory containing config's "cwd" or ~/Strata-qwen4)
-#   STRATA_DROP_CACHE  (default: ~/.local/bin/strata-drop-cache if executable)
-#   STRATA_GPU_INDEX   (default: 0)
-#   STRATA_MIN_AVAIL_GB (default: 40)
+#   STRATA_QWEN4_DIR          (default: directory containing config's "cwd" or ~/Strata-qwen4)
+#   STRATA_DROP_CACHE         (default: ~/.local/bin/strata-drop-cache if executable)
+#   STRATA_GPU_INDEX          (default: 0; accepts index or PCI bus id e.g. 00000000:03:00.0)
+#   STRATA_LAUNCH_MIN_AVAIL_GB / STRATA_MIN_AVAIL_GB (default: 58 for Q4+Q8_0 engram; use 66 for Q6+Q8_0 engram)
 set -euo pipefail
 
 CFG="$1"
 PORT="$2"
 GPU_IDX="${STRATA_GPU_INDEX:-0}"
-MIN_AVAIL_GB="${STRATA_MIN_AVAIL_GB:-40}"
+MIN_AVAIL_GB="${STRATA_LAUNCH_MIN_AVAIL_GB:-${STRATA_MIN_AVAIL_GB:-58}}"
 
 if [ -n "${STRATA_QWEN4_DIR:-}" ]; then
   STRATA_DIR="$STRATA_QWEN4_DIR"
@@ -20,10 +20,10 @@ else
   [ -n "$STRATA_DIR" ] || STRATA_DIR="$HOME/Strata-qwen4"
 fi
 
-# Wait for the previous model to release P100 VRAM (< 1500 MiB used) and RAM before loading.
+# Wait (up to 90 s) for the previous model to release P100 VRAM (< 1500 MiB used) and RAM before loading.
 if command -v nvidia-smi >/dev/null 2>&1; then
-  for _ in $(seq 1 60); do
-    vram_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i "$GPU_IDX" 2>/dev/null | tr -d ' ' || echo 0)
+  for _ in $(seq 1 90); do
+    vram_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i "$GPU_IDX" 2>/dev/null | head -n1 | tr -d ' ' || echo 0)
     avail_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 999999999)
     avail_gb=$((avail_kb / 1048576))
     if [ "${vram_used:-0}" -lt 1500 ] && [ "$avail_gb" -ge "$MIN_AVAIL_GB" ]; then

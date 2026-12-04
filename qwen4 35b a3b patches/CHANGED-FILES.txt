@@ -1,9 +1,20 @@
-# Files modified/added by 02-p100-sm60-q4lite-kernels.patch (P100 sm_60 kernels & q4_lite fixes)
+# Files modified/added by 02-p100-sm60-q4lite-kernels.patch (28 files: all P100 sm_60 kernels + Qwen4 DFlash2 + GP100 HFMA2 + AVX2 Q6_K)
+M	engine/include/strata/core/dflash2.hpp
+M	engine/include/strata/kernels/dflash2.hpp
 M	engine/include/strata/kernels/dp4a.hpp
 M	engine/include/strata/prefill/gemm.hpp
+M	engine/include/strata/prefill/prefill.hpp
+M	engine/src/core/dflash2.cpp
+M	engine/src/core/dflash2_parity.cpp
+M	engine/src/core/dflash2_ring_test.cpp
 M	engine/src/core/layer.cpp
 M	engine/src/core/mtp.cpp
 M	engine/src/core/verify.cpp
+M	engine/src/kernels/cpu/kq_avx2.cpp
+M	engine/src/kernels/cpu/kq_dots_avx2.cpp
+M	engine/src/kernels/cpu/kq_dots_avx2.hpp
+M	engine/src/kernels/cpu/native_expert.cpp
+M	engine/src/kernels/cuda/dflash2.cu
 M	engine/src/kernels/cuda/fused_gr.cu
 M	engine/src/kernels/cuda/iq_kernels.cu
 A	engine/src/kernels/cuda/kq_dense_sm60.cuh
@@ -13,6 +24,26 @@ M	engine/src/kernels/cuda/qsa_pattn.cu
 M	engine/src/kernels/cuda/qsa_select.cu
 M	engine/src/kernels/cuda/verify_kernels.cu
 M	engine/src/prefill/gemm.cu
+M	engine/src/prefill/prefill.cpp
+M	engine/src/program/generate.cpp
+M	engine/src/quant/x86/dot_avx2.cpp
+
+# Subset modified by 03-qwen4-dflash2-hfma2-avx2-q6k.patch (15 files: incremental patch on top of prior 14-file P100 sm_60 patch)
+M	engine/include/strata/core/dflash2.hpp
+M	engine/include/strata/kernels/dflash2.hpp
+M	engine/include/strata/prefill/prefill.hpp
+M	engine/src/core/dflash2.cpp
+M	engine/src/core/dflash2_parity.cpp
+M	engine/src/core/dflash2_ring_test.cpp
+M	engine/src/kernels/cpu/kq_avx2.cpp
+M	engine/src/kernels/cpu/kq_dots_avx2.cpp
+M	engine/src/kernels/cpu/kq_dots_avx2.hpp
+M	engine/src/kernels/cpu/native_expert.cpp
+M	engine/src/kernels/cuda/dflash2.cu
+M	engine/src/kernels/cuda/kq_expert_sm60.cuh
+M	engine/src/prefill/prefill.cpp
+M	engine/src/program/generate.cpp
+M	engine/src/quant/x86/dot_avx2.cpp
 
 # Additional files modified/added by 01-qwen4-upstream-prs-7774-7782-7783-7786.patch (Niko1221/Strata Qwen4 PRs)
 A	docs/QWEN4_35B.md

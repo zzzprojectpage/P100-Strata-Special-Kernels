@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""6-case 256K-context floor/median/avg benchmark for Qwen4-35B-A3B on Strata 0.2.25.
+"""6-case 256K-context floor/median/avg benchmark for Qwen4-35B-A3B (UD-Q4_K_XL or UD-Q6_K_XL + DFlash2) on Strata 0.2.25.
 
 Usage:
-  python3 bench_qwen4.py CONFIG.json LABEL [--quick] [ENV=VAL ...] [--ARG=VAL ...]
+  python3 bench_qwen4.py CONFIG.json LABEL [--quick] [--df2-pack=PATH] [ENV=VAL ...] [--ARG=VAL ...]
 
 Environment variables:
   BENCH_PORT   Server port (default: 8095)
@@ -24,8 +24,15 @@ label = sys.argv[2]
 rest = sys.argv[3:]
 quick = "--quick" in rest
 rest = [a for a in rest if a != "--quick"]
-env_over = dict(a.split("=", 1) for a in rest if not a.startswith("--"))
-arg_over = [a[2:].split("=", 1) for a in rest if a.startswith("--")]
+df2_pack_over = None
+filtered = []
+for a in rest:
+    if a.startswith("--df2-pack="):
+        df2_pack_over = a.split("=", 1)[1]
+    else:
+        filtered.append(a)
+env_over = dict(a.split("=", 1) for a in filtered if not a.startswith("--"))
+arg_over = [a[2:].split("=", 1) for a in filtered if a.startswith("--")]
 
 cfg = json.loads(cfg_path.read_text())
 STRATA = Path(cfg.get("cwd") or os.environ.get("STRATA_DIR", ".")).resolve()
@@ -47,13 +54,13 @@ def load_docs() -> str:
         while len(text) < 60000:
             text += "\n\n" + text
         return text
-    # Fallback synthetic technical specification text
     block = (
         "Section: Stratified MoE Inference Architecture. "
         "Decode speed depends on resident VRAM expert cache hit rate, grouped kernel bandwidth, "
         "speculative draft acceptance, and KV cache streaming efficiency. "
-        "Environment variables STRATA_KQ_DENSE_SM60, STRATA_KQ_EXPERT_SM60, STRATA_GR_Q8_SM60, "
-        "STRATA_HGEMM_SM60, STRATA_VERIFY_DEVICE_HITS, STRATA_SH_STREAM, and STRATA_SPEC_COST "
+        "Environment variables STRATA_KQ_DENSE_SM60, STRATA_KQ_EXPERT_SM60, STRATA_KQ256, "
+        "STRATA_DF2_HFMA2, STRATA_DF2_HEAD_Q4, STRATA_GR_Q8_SM60, STRATA_HGEMM_SM60, "
+        "STRATA_VERIFY_DEVICE_HITS, STRATA_SH_STREAM, and STRATA_SPEC_COST "
         "control Pascal GP100 kernels and scheduling.\n"
     )
     return block * 250
@@ -95,19 +102,34 @@ def ask(text, think, mx):
     return d.get("timings", {}), d["choices"][0]["message"]
 
 
+def apply_flag(lst, k, v):
+    if v == "__DEL__":
+        if k in lst:
+            i = lst.index(k)
+            del lst[i : i + 2]
+    elif k in lst and v != "":
+        lst[lst.index(k) + 1] = v
+    elif k in lst:
+        pass
+    else:
+        lst += [k] + ([v] if v != "" else [])
+
+
 args = list(cfg["args"])
+uargs = list(cfg.get("user_args") or [])
 for kv in arg_over:
     k = "--" + kv[0]
     v = kv[1] if len(kv) > 1 else ""
-    if v == "__DEL__":
-        if k in args:
-            i = args.index(k)
-            del args[i : i + 2]
-    elif k in args and v != "":
-        args[args.index(k) + 1] = v
-    elif k not in args:
-        args += [k] + ([v] if v != "" else [])
+    apply_flag(args, k, v)
+    if k in ("--spec", "--draft-conf"):
+        apply_flag(uargs, k, v)
 cfg["args"] = args
+if uargs:
+    cfg["user_args"] = uargs
+if df2_pack_over is not None:
+    cfg.setdefault("dflash2", {})["pack"] = df2_pack_over
+    apply_flag(cfg["args"], "--draft-model", df2_pack_over)
+
 cfg["env"] = {**(cfg.get("env") or {}), **env_over}
 for k in list(cfg["env"].keys()):
     if cfg["env"][k] == "__DEL__":
@@ -148,6 +170,10 @@ try:
             raise SystemExit(f"TIMEOUT waiting for {label}")
         time.sleep(1)
     print(f"##### {label}: ready in {time.time() - t0:.1f} s", flush=True)
+    if eng_log.exists():
+        for line in eng_log.read_text().splitlines():
+            if any(w in line for w in ("expert cache", "dflash2:", "DFlash2 drafter", "VRAM free", "window warm-up", "PLE table", "prompt chunk auto")):
+                print("  [log]", line, flush=True)
     speeds = []
     results = []
     for name, text, think, mx in CASES:

@@ -11,8 +11,10 @@ cmake -S engine -B build-q4lite-sm60 -G Ninja \
   -DSTRATA_GEOMETRY=q4_lite
 ninja -C build-q4lite-sm60 strata -j $(nproc)
 
-# Optional: set -DSTRATA_BUILD_TESTS=ON to build GPU kernel parity tests:
-# ninja -C build-q4lite-sm60 native_expert_parity native_dense_parity native_dense_types_parity qsa_pattn_parity qsa_select_long_parity qsa_select_bench
+# Optional: set -DSTRATA_BUILD_TESTS=ON to build GPU & CPU kernel parity tests:
+# ninja -C build-q4lite-sm60 native_expert_parity native_dense_parity native_dense_types_parity \
+#   qsa_pattn_parity qsa_select_long_parity qsa_select_bench \
+#   dflash2_q4_parity dflash2_parity dflash2_ring_test
 
 # Own-tower CPU vision encoder (required for Qwen4's qwen4 pre-tokenizer; older strata-vision binaries fail)
 cmake -S terminal/tools/vision -B build-vision -G Ninja \

@@ -1,6 +1,38 @@
 {
   "qwen4": {
-    "name": "Qwen4: Qwen4-35B-A3B UD-Q4_K_XL (Strata P100, 256K)",
+    "name": "Qwen4: Qwen4-35B-A3B UD-Q4_K_XL + DFlash2 (Strata P100, 256K)",
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "limit": {
+      "context": 262144,
+      "input": 245536,
+      "output": 262144
+    },
+    "reasoning_options": [],
+    "variants": {
+      "off": {
+        "reasoningEffort": "none"
+      },
+      "low": {
+        "reasoningEffort": "low"
+      },
+      "high": {
+        "reasoningEffort": "high"
+      },
+      "xhigh": {
+        "reasoningEffort": "xhigh"
+      }
+    }
+  },
+  "qwen4-q6": {
+    "name": "Qwen4 Q6: Qwen4-35B-A3B UD-Q6_K_XL + DFlash2 (Strata P100, 256K)",
     "modalities": {
       "input": [
         "text",
