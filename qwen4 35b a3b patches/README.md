@@ -91,7 +91,7 @@ cd "P100-Strata-Special-Kernels/qwen4 35b a3b patches"
   --data-dir "/mnt/models/qwen4-35b-q6kxl" \
   --cuda-dir "/usr/local/cuda-12.9"
 
-# Or install full lossless Q8_0 + Q8_0 Engram in RAM + RadixArk DFlash2 (reuses built engine!):
+# Or install full lossless Q8_0 + Q8_0 Engram in RAM + Dec 7 Unsloth MTP (IQ4_NL + Q4_0, default for q8):
 ./setup_qwen4_p100.sh \
   --quant q8 \
   --strata-dir "$HOME/Strata-qwen4" \
@@ -101,11 +101,12 @@ cd "P100-Strata-Special-Kernels/qwen4 35b a3b patches"
 
 Useful optional flags for `setup_qwen4_p100.sh`:
 - `--quant q4|q6|q8` — select `UD-Q4_K_XL` (`q4`, default), `UD-Q6_K_XL` (`q6`), or `Q8_0` (`q8`).
+- `--drafter auto|mtp|dflash2` — select draft model (`auto` uses **Dec 7 Unsloth MTP `rt-iq4nl` (`IQ4_NL` + `--mtp-q4 all`)** for `q8` and `RadixArk` DFlash2 for `q4`/`q6`; pass `--drafter mtp` or `--drafter dflash2` to override).
 - `--gpu 0` — GPU index under `CUDA_DEVICE_ORDER=PCI_BUS_ID` (important if you also have a display GPU like a GTX 750 Ti!).
 - `--port 8081` — default port written into the generated config and `start_qwen4_<quant>.sh`.
-- `--skip-download` — skip Hugging Face downloads if files are already placed under `<data-dir>/models/` and `<data-dir>/dflash2/hf/`.
+- `--skip-download` — skip Hugging Face downloads if files are already placed under `<data-dir>/models/` and `<data-dir>/dflash2/hf/` (or `<data-dir>/mtp-1207/`).
 - `--no-vision` — skip `mmproj-F16.gguf` and `strata-vision` if you only want text.
-- `--with-tests` — also compile all CUDA & CPU kernel parity test binaries (including `dflash2_q4_parity`, `dflash2_parity`, `dflash2_ring_test`).
+- `--with-tests` — also compile all CUDA & CPU kernel parity test binaries (including `kv_stream_parity`, `kv_window_parity`, `batch_rows_parity`, `qsa_rows_bench`, `dflash2_q4_parity`, `dflash2_parity`, `dflash2_ring_test`).
 
 > **Tip when installing multiple quants:** You can symlink `<data-dir>/models/engram`, `<data-dir>/dflash2`, and `<data-dir>/models/mmproj-F16.gguf` to your first directory to avoid storing duplicate copies of the 21.8 GB `Q8_0` engram, 213 MiB DFlash2 pack, and vision mmproj.
 
@@ -143,12 +144,15 @@ Start the generated standalone server:
   cd Strata-qwen4
   git apply "/path/to/P100-Strata-Special-Kernels/qwen4 35b a3b patches/patches/02-p100-sm60-q4lite-kernels.patch"
   ```
-- **Option C — Upgrading an existing checkout that already applied `03-qwen4-dflash2-hfma2-avx2-q6k.patch`:**
-  Apply ONLY the 8-file incremental patch:
+- **Option C — Upgrading an existing checkout:**
   ```bash
   cd Strata-qwen4
+  # From 03:
   git apply "/path/to/P100-Strata-Special-Kernels/qwen4 35b a3b patches/patches/04-qwen4-q8-iq-sm60-avx2.patch"
+  # From 04:
+  git apply "/path/to/P100-Strata-Special-Kernels/qwen4 35b a3b patches/patches/05-qwen4-q8-mtp1207-sm60-hfma2-flashattn.patch"
   ```
+  *(Or simply re-run `./setup_qwen4_p100.sh` — it automatically detects which patches are present and applies only the missing ones.)*
 
 ### Step 2: Create Python Venv & Build (`sm_60`, CUDA 12.x)
 
@@ -239,15 +243,16 @@ Copy `run/qwen4-35b-q4kxl.json` and/or `run/qwen4-35b-q6kxl.json` and replace `/
 
 | Path | Description |
 | --- | --- |
-| `setup_qwen4_p100.sh` | One-command plug-and-play installer supporting `--quant q4`, `--quant q6`, and `--quant q8` (clone, patch, build, download, split, pack DFlash2, generate config & start script) |
+| `setup_qwen4_p100.sh` | One-command plug-and-play installer supporting `--quant q4|q6|q8` and `--drafter auto|mtp|dflash2` (auto-defaults `q8` to Unsloth's Dec 7 MTP `IQ4_NL`+`Q4_0`, upgrades existing checkouts, builds engine, converts weights/drafter, renders config & start script) |
 | `patches/strata-0.2.25-qwen4-p100-full.patch` | Single combined `-p1` patch against pristine `Niko1221/Strata` `v0.2.25` (`781d7d5`) |
 | `patches/01-qwen4-upstream-prs-7774-7782-7783-7786.patch` | Upstream Niko Strata Qwen4 PRs (`#7774`, `#7782`, `#7783`, `#7786`) cleanly bundled |
-| `patches/02-p100-sm60-q4lite-kernels.patch` | Complete 30-file P100 `sm_60` kernel + Qwen4 DFlash2 + GP100 `HFMA2` + `Q4_0` head + AVX2 `Q6_K`/`Q8_0` + `sm_60` `Q8_0`/`IQ2`/`IQ3` patch |
+| `patches/02-p100-sm60-q4lite-kernels.patch` | Complete 32-file P100 `sm_60` bundle (all `sm_60` kernels, DFlash2, `Q8_0` in-place, `HFMA2` FlashDecoding `int8` attention, AVX2 `Q6_K`/`Q8_0`) |
 | `patches/03-qwen4-dflash2-hfma2-avx2-q6k.patch` | Incremental 15-file patch adding Qwen4 DFlash2 + GP100 `HFMA2` + `Q4_0` head + AVX2 `Q6_K` + `Q6_K NCM=4` on top of the earlier 14-file P100 patch |
 | `patches/04-qwen4-q8-iq-sm60-avx2.patch` | Incremental 8-file patch on top of `03` adding bit-exact multi-token AVX2 `Q8_0` CPU kernels, `sm_60` XMAD `Q8_0` gate/up GPU kernel, coalesced `__half2` `dq_q8_0` prefill dequant, and `sm_60` `IQ2`/`IQ3` kernels |
-| `src/dflash2.cu`, `src/kq_dots_avx2.{hpp,cpp}`, `src/kq_avx2.cpp`, `src/kq_dense_sm60.cuh`, `src/kq_expert_sm60.cuh` | Standalone readable copies of the custom Pascal `sm_60` CUDA and Haswell AVX2 `Q6_K`/`Q8_0` kernel sources |
+| `patches/05-qwen4-q8-mtp1207-sm60-hfma2-flashattn.patch` | Incremental 11-file patch on top of `04` adding zero-VRAM `Q8_0` in-place packing + `LDG.128` GEMV (`STRATA_Q8_INPLACE=1`), `STRATA_GR_Q8_SM60=12` packed `HFMA2` HC, pipelined `LDG.128` `Q8_0` GPU experts, and **GP100 `HFMA2` FlashDecoding Split-K `int8` decode attention (`qsa_attn_sm60.cuh`, `STRATA_ATTN_SM60_HFMA2=1`)** |
+| `src/qsa_attn_sm60.cuh`, `src/q8_sm60.cuh`, `src/dflash2.cu`, `src/kq_dots_avx2.{hpp,cpp}`, `src/kq_avx2.cpp`, `src/kq_dense_sm60.cuh`, `src/kq_expert_sm60.cuh` | Standalone readable copies of the custom Pascal `sm_60` CUDA and Haswell AVX2 kernel sources |
 | `profiles/expert-profile-qwen4-40x256.bin` | Pre-trained 40×256 Qwen4 expert routing profile (82 KB) |
-| `run/qwen4-35b-q4kxl.json`, `run/qwen4-35b-q6kxl.json`, `run/qwen4-35b-q8_0.json` | Tuned 256K-context config templates (`--vram-reserve-mib 448` for Q4/Q6; `--vram-reserve-mib 192` for Q8_0) |
+| `run/qwen4-35b-q4kxl.json`, `run/qwen4-35b-q6kxl.json`, `run/qwen4-35b-q8_0.json` | Tuned 256K-context config templates (`--vram-reserve-mib 448` + DFlash2 for Q4/Q6; Dec 7 Unsloth MTP `rt-iq4nl`, `STRATA_ATTN_SM60_HFMA2=1`, `STRATA_SELECT_LONG_AT=0`, `STRATA_Q8_INPLACE=1`, `STRATA_GR_Q8_SM60=12`, `--vram-reserve-mib 256` for Q8_0) |
 | `bin/strata-launch-qwen4`, `bin/strata-drop-cache` | Portable `llama-swap` launcher (waits for VRAM/RAM release) and rootless page-cache dropper |
 | `llama-swap/qwen4-entry.yaml` | Drop-in `llama-swap` entries for `qwen4` (`UD-Q4_K_XL`), `qwen4-q6` (`UD-Q6_K_XL`), and `qwen4-q8` (`Q8_0`) |
 | `opencode/qwen4-opencode-snippet.json` | Drop-in OpenCode entries for `qwen4`, `qwen4-q6`, and `qwen4-q8` (256K context, text+image, `off`/`low`/`high`/`xhigh`) |
@@ -285,6 +290,12 @@ STRATA_KQ_DENSE_SM60=1 ./build-q4lite-sm60/native_dense_parity
 STRATA_KQ_DENSE_SM60=1 ./build-q4lite-sm60/native_dense_types_parity
 STRATA_PATTN_SM60=1 ./build-q4lite-sm60/qsa_pattn_parity
 
-# 4) 6-case 256K floor/median/avg benchmark
+# 4) Attention & KV streaming parity + micro-bench (0 failures)
+STRATA_ATTN_SM60_HFMA2=1 ./build-q4lite-sm60/kv_stream_parity
+STRATA_ATTN_SM60_HFMA2=1 ./build-q4lite-sm60/kv_window_parity
+STRATA_ATTN_SM60_HFMA2=1 ./build-q4lite-sm60/batch_rows_parity
+STRATA_ATTN_SM60_HFMA2=1 ./build-q4lite-sm60/qsa_rows_bench
+
+# 5) 6-case 256K floor/median/avg benchmark
 python3 tools/bench_qwen4.py /path/to/qwen4-35b-q6kxl.json p100-q6-df2
 ```

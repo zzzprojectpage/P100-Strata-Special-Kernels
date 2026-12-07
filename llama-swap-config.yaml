@@ -138,6 +138,19 @@ models:
       - "qwen4-q6kxl"
       - "qwen4-35b-q6"
     ttl: 0
+  qwen4-q8:
+    name: "Qwen4 Q8: Qwen4-35B-A3B Q8_0 + Dec 7 MTP (Unsloth, P100 sm_60)"
+    description: "Unsloth Qwen4-35B-A3B Q8_0 (40x Q8_0/Q8_0 experts) on Strata 0.2.25 q4_lite with Dec 7 updated Unsloth MTP drafter (native IQ4_NL/IQ4_NL experts + Q4_0 projections & draft head, --spec 6 --spec-min-p 0.70), in-place packed Pascal sm_60 XMAD Q8_0 dense & LM head kernels (+0 MiB VRAM), packed GP100 HFMA2 Q8_0 hyper-connections (STRATA_GR_Q8_SM60=12), software-pipelined LDG.128 XMAD Q8_0 GPU experts, GP100 HFMA2 FlashDecoding Split-K int8 decode attention (STRATA_ATTN_SM60_HFMA2=1), always-on multi-CTA QSA selection (STRATA_SELECT_LONG_AT=0), bit-exact multi-token AVX2 Q8_0 CPU kernels, 3,430 VRAM expert slots (--vram-reserve-mib 256, ~144 MiB post-prefill VRAM headroom through 128K–256K ctx), 16K prefill chunks, int8 K/V streaming, BF16 engram (PLE) locked in RAM, and CPU vision. 256K context, ~103–119 tok/s short/code decode and ~95 tok/s sustained at 64K–128K ctx, ~1,125–1,180 tok/s long prefill, reads pictures. Uses ~89 GB of RAM."
+    cmd: /home/test/.local/bin/strata-launch-qwen4 /mnt/models/strata/run/qwen4-35b-q8_0/qwen4-35b-q8_0.json ${PORT}
+    env:
+      - "STRATA_ALLOWED_HOSTS=test.local,test"
+      - "STRATA_LAUNCH_MIN_AVAIL_GB=92"
+    aliases:
+      - "q8"
+      - "qwen4-q8_0"
+      - "qwen4-35b-q8"
+      - "qwen4-35b-a3b-q8"
+    ttl: 0
 
 hooks:
   on_startup:

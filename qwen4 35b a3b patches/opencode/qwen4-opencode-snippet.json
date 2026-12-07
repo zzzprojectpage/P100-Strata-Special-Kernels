@@ -64,7 +64,7 @@
     }
   },
   "qwen4-q8": {
-    "name": "Qwen4 Q8: Qwen4-35B-A3B Q8_0 + DFlash2 (Strata P100, 256K)",
+    "name": "Qwen4 Q8: Qwen4-35B-A3B Q8_0 + Dec 7 MTP (Strata P100, 256K)",
     "modalities": {
       "input": [
         "text",

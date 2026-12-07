@@ -456,6 +456,454 @@ __device__ __forceinline__ void eval_iq4nl_row(const uint8_t* row, const uint4* 
     }
 }
 
+// High-bandwidth software-pipelined 544B (16-block) LDG.128 + XMAD Q8_0 kernels for Pascal GP100 (sm_60).
+// Every 16 consecutive Q8_0 blocks = 544 bytes = 34 uint4 (100% 16B-aligned coalesced LDG.128 when row % 16 == 0).
+// Each warp stages one 544B chunk into a 34-uint4 per-warp smem buffer (zero spills, 3 CTAs/SM for gu at n_embd=2048,
+// 4+ CTAs/SM for down at n_ff=512), prefetches the next chunk/row via __ldg into registers before compute, and runs
+// full-rate XMAD with 2 lanes per 32-element block (only 1 integer shuffle per block).
+
+template<int NC>
+__device__ __forceinline__ void eval_q8_544_chunk(const uint32_t* __restrict__ wp,
+                                                  const uint4* __restrict__ sx_u4,
+                                                  const __half* __restrict__ sd_h,
+                                                  int nb32, std::size_t col_u4, int lb_base,
+                                                  int blk_id, int half_id, int is_odd, int pair,
+                                                  int base_w, uint32_t sh, float (&acc)[NC]) {
+    const uint32_t w0 = wp[base_w + 0];
+    const uint32_t w1 = wp[base_w + 1];
+    const uint32_t w2 = wp[base_w + 2];
+    const uint32_t w3 = wp[base_w + 3];
+    const uint32_t w4 = is_odd ? 0u : wp[base_w + 4];
+    const uint32_t v0 = __funnelshift_r(w0, w1, sh);
+    const uint32_t v1 = __funnelshift_r(w1, w2, sh);
+    const uint32_t v2 = __funnelshift_r(w2, w3, sh);
+    const uint32_t v3 = __funnelshift_r(w3, w4, sh);
+    const uint16_t db = (half_id == 0) ? (is_odd ? uint16_t(wp[pair * 17 + 8] >> 16) : uint16_t(w0 & 0xFFFFu)) : 0u;
+    const float d = (half_id == 0) ? __half2float(__ushort_as_half(db)) : 0.0f;
+    const int lb = lb_base + blk_id;
+    const std::size_t x0 = std::size_t(lb) * 4u + std::size_t(half_id) * 2u;
+    const uint32_t q0 = s8_even_to_s16x2(v0), q1 = s8_odd_to_s16x2(v0);
+    const uint32_t q2 = s8_even_to_s16x2(v1), q3 = s8_odd_to_s16x2(v1);
+    const uint32_t q4 = s8_even_to_s16x2(v2), q5 = s8_odd_to_s16x2(v2);
+    const uint32_t q6 = s8_even_to_s16x2(v3), q7 = s8_odd_to_s16x2(v3);
+#pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        int s = xmad4(q0, q1, q2, q3, sx_u4[std::size_t(j) * col_u4 + x0], 0);
+        s = xmad4(q4, q5, q6, q7, sx_u4[std::size_t(j) * col_u4 + x0 + 1], s);
+        s += __shfl_down_sync(0xffffffffu, s, 1, 2);
+        if (half_id == 0) acc[j] = fmaf(d * __half2float(sd_h[j * nb32 + lb]), float(s), acc[j]);
+    }
+}
+
+template<bool FUSED>
+__global__ void __launch_bounds__(256, 3)
+gu_q8_kernel_sm60(const unsigned long long* __restrict__ grp_ptr,
+                  const int32_t* __restrict__ grp_start,
+                  const int32_t* __restrict__ n_groups,
+                  const int32_t* __restrict__ ent_tok,
+                  const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                  block_q8_1* __restrict__ hq, float* __restrict__ gate,
+                  float* __restrict__ up) {
+    constexpr int NWARP = 8, NCM = 4;
+    __shared__ uint4 wbuf[NWARP][34];      // 4352 B
+    __shared__ float s_gate[NCM][RH];      // 512 B (total with n_embd=2048 dyn smem 16896B = 21760B -> 3 CTAs/SM!)
+    extern __shared__ uint4 kqe_q8_smem[];
+
+    const int ng = *n_groups;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const int n_embd = int(L.n_embd), nb32 = n_embd / 32, hb = int(L.n_ff / 32);
+    const int r0 = int(blockIdx.x) * RH;
+
+    uint4* sx_u4 = kqe_q8_smem;
+    const std::size_t col_u4 = std::size_t(nb32) * 4u;
+    __half* sd_h = reinterpret_cast<__half*>(sx_u4 + std::size_t(NCM) * col_u4);
+
+    const int blk_id = lane >> 1, half_id = lane & 1, is_odd = blk_id & 1;
+    const uint32_t sh = is_odd ? 0u : 16u;
+    const int pair = blk_id >> 1;
+    const int base_w = pair * 17 + (is_odd ? (9 + half_id * 4) : (half_id * 4));
+    const uint32_t* wp = reinterpret_cast<const uint32_t*>(wbuf[warp]);
+
+    for (int g = int(blockIdx.y); g < ng; g += int(gridDim.y)) {
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+
+        for (int c0 = e0; c0 < e1; c0 += NCM) {
+            const int cn = min(NCM, e1 - c0);
+            __syncthreads();
+            for (int idx = tid; idx < cn * nb32; idx += 256) {
+                const int j = idx / nb32, lb32 = idx % nb32;
+                const block_q8_1* xb = xq + std::size_t(ent_tok[c0 + j]) * nb32 + lb32;
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(xb->qs);
+                uint4* dst_col = sx_u4 + std::size_t(j) * col_u4 + std::size_t(lb32) * 4u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t v0 = src[2 * i], v1 = src[2 * i + 1];
+                    dst_col[i] = make_uint4(s8_even_to_s16x2(v0), s8_odd_to_s16x2(v0),
+                                            s8_even_to_s16x2(v1), s8_odd_to_s16x2(v1));
+                }
+                sd_h[j * nb32 + lb32] = __low2half(xb->ds);
+            }
+            __syncthreads();
+
+            auto run_rows = [&](auto ntc) {
+                constexpr int NC = decltype(ntc)::value;
+                const uint4* g0 = reinterpret_cast<const uint4*>(blob + std::size_t(r0 + warp) * L.gu_row);
+                uint4 pf0 = __ldg(g0 + lane);
+                uint4 pf1 = (lane < 2) ? __ldg(g0 + 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+
+#pragma unroll 1
+                for (int p = 0; p < 8; ++p) {
+                    const int rl = (p & 3) * NWARP + warp;
+                    const bool is_up = (p >= 4);
+                    const uint8_t* row = blob + (is_up ? L.up_off : std::size_t(0)) + std::size_t(r0 + rl) * L.gu_row;
+                    const int np = p + 1;
+                    const uint8_t* row_next = (np < 8)
+                        ? (blob + ((np >= 4) ? L.up_off : std::size_t(0)) + std::size_t(r0 + (np & 3) * NWARP + warp) * L.gu_row)
+                        : row;
+                    float acc[NC];
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
+
+                    for (int lb_base = 0; lb_base < nb32; lb_base += 16) {
+                        wbuf[warp][lane] = pf0;
+                        if (lane < 2) wbuf[warp][32 + lane] = pf1;
+                        __syncwarp();
+                        if (lb_base + 16 < nb32) {
+                            const uint4* gn = reinterpret_cast<const uint4*>(row + std::size_t(lb_base + 16) * 34);
+                            pf0 = __ldg(gn + lane);
+                            if (lane < 2) pf1 = __ldg(gn + 32 + lane);
+                        } else if (np < 8) {
+                            const uint4* gn = reinterpret_cast<const uint4*>(row_next);
+                            pf0 = __ldg(gn + lane);
+                            if (lane < 2) pf1 = __ldg(gn + 32 + lane);
+                        }
+                        eval_q8_544_chunk<NC>(wp, sx_u4, sd_h, nb32, col_u4, lb_base,
+                                              blk_id, half_id, is_odd, pair, base_w, sh, acc);
+                    }
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        float v = (half_id == 0) ? acc[j] : 0.0f;
+                        v += __shfl_xor_sync(0xffffffffu, v, 16);
+                        v += __shfl_xor_sync(0xffffffffu, v, 8);
+                        v += __shfl_xor_sync(0xffffffffu, v, 4);
+                        v += __shfl_xor_sync(0xffffffffu, v, 2);
+                        if (lane == 0) {
+                            if constexpr (FUSED) {
+                                if (!is_up) {
+                                    s_gate[j][rl] = v;
+                                } else {
+                                    const float gg = s_gate[j][rl];
+                                    s_gate[j][rl] = __fmul_rn(gg / (1.0f + __expf(-gg)), v);
+                                }
+                            } else {
+                                if (!is_up) gate[std::size_t(c0 + j) * L.n_ff + r0 + rl] = v;
+                                else        up[std::size_t(c0 + j) * L.n_ff + r0 + rl]   = v;
+                            }
+                        }
+                    }
+                }
+            };
+
+            switch (cn) {
+                case 1: run_rows(std::integral_constant<int, 1>{}); break;
+                case 2: run_rows(std::integral_constant<int, 2>{}); break;
+                case 3: run_rows(std::integral_constant<int, 3>{}); break;
+                default: run_rows(std::integral_constant<int, 4>{}); break;
+            }
+
+            if constexpr (FUSED) {
+                __syncthreads();
+                if (warp < cn) {
+                    const float xi = s_gate[warp][lane];
+                    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                    }
+                    const float dq = q8_1_finite(amax / 127.0f);
+                    const int8_t qv = q8_1_quant(xi, dq, amax);
+                    block_q8_1* y = hq + std::size_t(c0 + warp) * hb + blockIdx.x;
+                    y->qs[lane] = qv;
+                    if (lane == 0) y->ds = q8_1_ds(dq, sum);
+                }
+            }
+        }
+    }
+}
+
+constexpr int DRB_Q8 = 32;
+
+inline std::size_t down_q8_smem_bytes(int64_t n_ff) {
+    const std::size_t hb = (std::size_t) (n_ff / 32);
+    return 4u * (hb * 64u + hb * sizeof(__half));
+}
+
+// Fast exact n_ff==512 (hb==16, Qwen4-35B-A3B) Q8_0 down projection:
+// Row-pipelined 544B LDG.128, reg-preloaded x for cn==1 (0 __syncthreads), smem x for cn==2..4, 0 spills.
+__global__ void __launch_bounds__(256, 4)
+down_q8_512_kernel_sm60(const unsigned long long* __restrict__ grp_ptr,
+                        const int32_t* __restrict__ grp_start,
+                        const int32_t* __restrict__ n_groups,
+                        const int32_t* __restrict__ ent_dst,
+                        const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                        float* __restrict__ out) {
+    constexpr int NCM = 4, NWARP = 8, HB = 16, RPP = DRB_Q8 / NWARP;
+    __shared__ uint4 wbuf[NWARP][34];      // 4352 B
+    extern __shared__ uint4 kqe_dq8_smem[];
+
+    const int ng = *n_groups;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const int nrow = int(L.n_embd);
+
+    uint4* sx_u4 = kqe_dq8_smem;
+    constexpr std::size_t col_u4 = std::size_t(HB) * 4u;
+    __half* sd_h = reinterpret_cast<__half*>(sx_u4 + std::size_t(NCM) * col_u4);
+
+    const int blk_id = lane >> 1, half_id = lane & 1, is_odd = blk_id & 1;
+    const uint32_t sh = is_odd ? 0u : 16u;
+    const int pair = blk_id >> 1;
+    const int base_w = pair * 17 + (is_odd ? (9 + half_id * 4) : (half_id * 4));
+    const uint32_t* wp = reinterpret_cast<const uint32_t*>(wbuf[warp]);
+
+    for (int g = int(blockIdx.y); g < ng; g += int(gridDim.y)) {
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+
+        for (int c0 = e0; c0 < e1; c0 += NCM) {
+            const int cn = min(NCM, e1 - c0);
+            const int r_first = int(blockIdx.x) * DRB_Q8 + warp;
+            if (r_first >= nrow) continue;
+
+            if (cn == 1) {
+                const block_q8_1* xb = hq + std::size_t(c0) * HB + blk_id;
+                const uint32_t* xp = reinterpret_cast<const uint32_t*>(xb->qs) + half_id * 4;
+                const uint32_t u0 = __ldg(xp + 0), u1 = __ldg(xp + 1), u2 = __ldg(xp + 2), u3 = __ldg(xp + 3);
+                const uint4 x0_r = make_uint4(s8_even_to_s16x2(u0), s8_odd_to_s16x2(u0), s8_even_to_s16x2(u1), s8_odd_to_s16x2(u1));
+                const uint4 x1_r = make_uint4(s8_even_to_s16x2(u2), s8_odd_to_s16x2(u2), s8_even_to_s16x2(u3), s8_odd_to_s16x2(u3));
+                const float sd_r = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(&xb->ds))));
+                const std::size_t out_row_base = std::size_t(ent_dst[c0]) * L.n_embd;
+
+                const uint4* g0 = reinterpret_cast<const uint4*>(blob + std::size_t(r_first) * L.d_row);
+                uint4 pf0 = __ldg(g0 + lane);
+                uint4 pf1 = (lane < 2) ? __ldg(g0 + 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+
+#pragma unroll 1
+                for (int p = 0; p < RPP; ++p) {
+                    const int r = r_first + p * NWARP;
+                    if (r >= nrow) break;
+                    wbuf[warp][lane] = pf0;
+                    if (lane < 2) wbuf[warp][32 + lane] = pf1;
+                    __syncwarp();
+                    if (p + 1 < RPP && r + NWARP < nrow) {
+                        const uint4* gn = reinterpret_cast<const uint4*>(blob + std::size_t(r + NWARP) * L.d_row);
+                        pf0 = __ldg(gn + lane);
+                        if (lane < 2) pf1 = __ldg(gn + 32 + lane);
+                    }
+                    const uint32_t w0 = wp[base_w + 0], w1 = wp[base_w + 1], w2 = wp[base_w + 2], w3 = wp[base_w + 3];
+                    const uint32_t w4 = is_odd ? 0u : wp[base_w + 4];
+                    const uint32_t v0 = __funnelshift_r(w0, w1, sh);
+                    const uint32_t v1 = __funnelshift_r(w1, w2, sh);
+                    const uint32_t v2 = __funnelshift_r(w2, w3, sh);
+                    const uint32_t v3 = __funnelshift_r(w3, w4, sh);
+                    const uint16_t db = (half_id == 0) ? (is_odd ? uint16_t(wp[pair * 17 + 8] >> 16) : uint16_t(w0 & 0xFFFFu)) : 0u;
+                    const float d = (half_id == 0) ? __half2float(__ushort_as_half(db)) : 0.0f;
+                    int s = xmad4(s8_even_to_s16x2(v0), s8_odd_to_s16x2(v0), s8_even_to_s16x2(v1), s8_odd_to_s16x2(v1), x0_r, 0);
+                    s = xmad4(s8_even_to_s16x2(v2), s8_odd_to_s16x2(v2), s8_even_to_s16x2(v3), s8_odd_to_s16x2(v3), x1_r, s);
+                    s += __shfl_down_sync(0xffffffffu, s, 1, 2);
+                    float v = (half_id == 0) ? (d * sd_r * float(s)) : 0.0f;
+                    v += __shfl_xor_sync(0xffffffffu, v, 16);
+                    v += __shfl_xor_sync(0xffffffffu, v, 8);
+                    v += __shfl_xor_sync(0xffffffffu, v, 4);
+                    v += __shfl_xor_sync(0xffffffffu, v, 2);
+                    if (lane == 0) out[out_row_base + r] = v;
+                }
+            } else {
+                __syncthreads();
+                for (int idx = tid; idx < cn * HB; idx += 256) {
+                    const int j = idx / HB, b = idx % HB;
+                    const block_q8_1* hx = hq + std::size_t(c0 + j) * HB + b;
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(hx->qs);
+                    uint4* dst_col = sx_u4 + std::size_t(j) * col_u4 + std::size_t(b) * 4u;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t v0 = src[2 * i], v1 = src[2 * i + 1];
+                        dst_col[i] = make_uint4(s8_even_to_s16x2(v0), s8_odd_to_s16x2(v0),
+                                                s8_even_to_s16x2(v1), s8_odd_to_s16x2(v1));
+                    }
+                    sd_h[j * HB + b] = __low2half(hx->ds);
+                }
+                __syncthreads();
+
+                auto run_dn = [&](auto ntc) {
+                    constexpr int NC = decltype(ntc)::value;
+                    const uint4* g0 = reinterpret_cast<const uint4*>(blob + std::size_t(r_first) * L.d_row);
+                    uint4 pf0 = __ldg(g0 + lane);
+                    uint4 pf1 = (lane < 2) ? __ldg(g0 + 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll 1
+                    for (int p = 0; p < RPP; ++p) {
+                        const int r = r_first + p * NWARP;
+                        if (r >= nrow) break;
+                        wbuf[warp][lane] = pf0;
+                        if (lane < 2) wbuf[warp][32 + lane] = pf1;
+                        __syncwarp();
+                        if (p + 1 < RPP && r + NWARP < nrow) {
+                            const uint4* gn = reinterpret_cast<const uint4*>(blob + std::size_t(r + NWARP) * L.d_row);
+                            pf0 = __ldg(gn + lane);
+                            if (lane < 2) pf1 = __ldg(gn + 32 + lane);
+                        }
+                        float acc[NC];
+#pragma unroll
+                        for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
+                        eval_q8_544_chunk<NC>(wp, sx_u4, sd_h, HB, col_u4, 0,
+                                              blk_id, half_id, is_odd, pair, base_w, sh, acc);
+#pragma unroll
+                        for (int j = 0; j < NC; ++j) {
+                            float v = (half_id == 0) ? acc[j] : 0.0f;
+                            v += __shfl_xor_sync(0xffffffffu, v, 16);
+                            v += __shfl_xor_sync(0xffffffffu, v, 8);
+                            v += __shfl_xor_sync(0xffffffffu, v, 4);
+                            v += __shfl_xor_sync(0xffffffffu, v, 2);
+                            if (lane == 0) out[std::size_t(ent_dst[c0 + j]) * L.n_embd + r] = v;
+                        }
+                    }
+                };
+                switch (cn) {
+                    case 2: run_dn(std::integral_constant<int, 2>{}); break;
+                    case 3: run_dn(std::integral_constant<int, 3>{}); break;
+                    default: run_dn(std::integral_constant<int, 4>{}); break;
+                }
+            }
+        }
+    }
+}
+
+// General Q8_0 down projection (any n_ff % 64 == 0, d_row % 8 == 0, e.g. n_ff=640 / 1024 / 2048):
+// Coalesced LDG.64 (uint2) into 544B per-warp wbuf + clean tail for hb % 16 != 0.
+__global__ void __launch_bounds__(256, 4)
+down_q8_gen_kernel_sm60(const unsigned long long* __restrict__ grp_ptr,
+                        const int32_t* __restrict__ grp_start,
+                        const int32_t* __restrict__ n_groups,
+                        const int32_t* __restrict__ ent_dst,
+                        const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                        float* __restrict__ out) {
+    constexpr int NCM = 4, NWARP = 8, RPP = DRB_Q8 / NWARP;
+    __shared__ uint4 wbuf[NWARP][34];      // 4352 B = 68 uint2 / warp
+    extern __shared__ uint4 kqe_dq8g_smem[];
+
+    const int ng = *n_groups;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const int n_ff = int(L.n_ff), hb = n_ff / 32, nrow = int(L.n_embd);
+
+    uint4* sx_u4 = kqe_dq8g_smem;
+    const std::size_t col_u4 = std::size_t(hb) * 4u;
+    __half* sd_h = reinterpret_cast<__half*>(sx_u4 + std::size_t(NCM) * col_u4);
+
+    const int blk_id = lane >> 1, half_id = lane & 1, is_odd = blk_id & 1;
+    const uint32_t sh = is_odd ? 0u : 16u;
+    const int pair = blk_id >> 1;
+    const int base_w = pair * 17 + (is_odd ? (9 + half_id * 4) : (half_id * 4));
+    uint2* wbuf2 = reinterpret_cast<uint2*>(wbuf[warp]);
+    uint32_t* wp = reinterpret_cast<uint32_t*>(wbuf[warp]);
+
+    for (int g = int(blockIdx.y); g < ng; g += int(gridDim.y)) {
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+
+        for (int c0 = e0; c0 < e1; c0 += NCM) {
+            const int cn = min(NCM, e1 - c0);
+            __syncthreads();
+            for (int idx = tid; idx < cn * hb; idx += 256) {
+                const int j = idx / hb, b = idx % hb;
+                const block_q8_1* hx = hq + std::size_t(c0 + j) * hb + b;
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(hx->qs);
+                uint4* dst_col = sx_u4 + std::size_t(j) * col_u4 + std::size_t(b) * 4u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t v0 = src[2 * i], v1 = src[2 * i + 1];
+                    dst_col[i] = make_uint4(s8_even_to_s16x2(v0), s8_odd_to_s16x2(v0),
+                                            s8_even_to_s16x2(v1), s8_odd_to_s16x2(v1));
+                }
+                sd_h[j * hb + b] = __low2half(hx->ds);
+            }
+            __syncthreads();
+
+            auto run_dn = [&](auto ntc) {
+                constexpr int NC = decltype(ntc)::value;
+#pragma unroll 1
+                for (int p = 0; p < RPP; ++p) {
+                    const int r = int(blockIdx.x) * DRB_Q8 + p * NWARP + warp;
+                    if (r >= nrow) break;
+                    const uint8_t* row = blob + std::size_t(r) * L.d_row;
+                    float acc[NC];
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
+
+                    int lb_base = 0;
+                    for (; lb_base + 16 <= hb; lb_base += 16) {
+                        const uint2* g2 = reinterpret_cast<const uint2*>(row + std::size_t(lb_base) * 34);
+                        wbuf2[lane] = __ldg(g2 + lane);
+                        wbuf2[32 + lane] = __ldg(g2 + 32 + lane);
+                        if (lane < 4) wbuf2[64 + lane] = __ldg(g2 + 64 + lane);
+                        __syncwarp();
+                        eval_q8_544_chunk<NC>(wp, sx_u4, sd_h, hb, col_u4, lb_base,
+                                              blk_id, half_id, is_odd, pair, base_w, sh, acc);
+                    }
+                    if (lb_base < hb) {
+                        const int rem = hb - lb_base;
+                        const int rem_u32 = (rem * 34) >> 2;
+                        const uint32_t* g32 = reinterpret_cast<const uint32_t*>(row + std::size_t(lb_base) * 34);
+                        for (int i = lane; i < rem_u32; i += 32) wp[i] = __ldg(g32 + i);
+                        __syncwarp();
+                        if (blk_id < rem) {
+                            const uint32_t w0 = wp[base_w + 0], w1 = wp[base_w + 1], w2 = wp[base_w + 2], w3 = wp[base_w + 3];
+                            const uint32_t w4 = is_odd ? 0u : wp[base_w + 4];
+                            const uint32_t v0 = __funnelshift_r(w0, w1, sh);
+                            const uint32_t v1 = __funnelshift_r(w1, w2, sh);
+                            const uint32_t v2 = __funnelshift_r(w2, w3, sh);
+                            const uint32_t v3 = __funnelshift_r(w3, w4, sh);
+                            const uint16_t db = (half_id == 0) ? (is_odd ? uint16_t(wp[pair * 17 + 8] >> 16) : uint16_t(w0 & 0xFFFFu)) : 0u;
+                            const float d = (half_id == 0) ? __half2float(__ushort_as_half(db)) : 0.0f;
+                            const int lb = lb_base + blk_id;
+                            const std::size_t x0 = std::size_t(lb) * 4u + std::size_t(half_id) * 2u;
+                            const uint32_t q0 = s8_even_to_s16x2(v0), q1 = s8_odd_to_s16x2(v0);
+                            const uint32_t q2 = s8_even_to_s16x2(v1), q3 = s8_odd_to_s16x2(v1);
+                            const uint32_t q4 = s8_even_to_s16x2(v2), q5 = s8_odd_to_s16x2(v2);
+                            const uint32_t q6 = s8_even_to_s16x2(v3), q7 = s8_odd_to_s16x2(v3);
+#pragma unroll
+                            for (int j = 0; j < NC; ++j) {
+                                int s = xmad4(q0, q1, q2, q3, sx_u4[std::size_t(j) * col_u4 + x0], 0);
+                                s = xmad4(q4, q5, q6, q7, sx_u4[std::size_t(j) * col_u4 + x0 + 1], s);
+                                s += __shfl_down_sync(0xffffffffu, s, 1, 2);
+                                if (half_id == 0) acc[j] = fmaf(d * __half2float(sd_h[j * hb + lb]), float(s), acc[j]);
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        float v = (half_id == 0) ? acc[j] : 0.0f;
+                        v += __shfl_xor_sync(0xffffffffu, v, 16);
+                        v += __shfl_xor_sync(0xffffffffu, v, 8);
+                        v += __shfl_xor_sync(0xffffffffu, v, 4);
+                        v += __shfl_xor_sync(0xffffffffu, v, 2);
+                        if (lane == 0) out[std::size_t(ent_dst[c0 + j]) * L.n_embd + r] = v;
+                    }
+                }
+            };
+            switch (cn) {
+                case 1: run_dn(std::integral_constant<int, 1>{}); break;
+                case 2: run_dn(std::integral_constant<int, 2>{}); break;
+                case 3: run_dn(std::integral_constant<int, 3>{}); break;
+                default: run_dn(std::integral_constant<int, 4>{}); break;
+            }
+        }
+    }
+}
+
 // Single-row multi-entry Q8_0 (8) dot helper (TPR=8 lanes per row, XOR-swizzled s16x2 smem, branchless XMAD).
 template<int NC, int NCM>
 __device__ __forceinline__ void eval_q8_0_row(const uint8_t* row, const uint4* sx_u4, const __half* sd_h,
@@ -1001,7 +1449,12 @@ inline void launch_gu(const NativeExpertLayout& L, long long grid_groups, cudaSt
     const dim3 grid(unsigned(L.n_ff / RH), unsigned(grid_groups));
     const std::size_t sh = gu_smem_bytes(L.n_embd, L.gu_type);
     switch (L.gu_type) {
-        case 8:  gu_kernel_xmad<8,  FUSED><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, gate, up); break;
+        case 8:
+            if (L.n_embd % 512 == 0 && L.up_off % 16 == 0 && L.gu_row % 16 == 0)
+                gu_q8_kernel_sm60<FUSED><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, gate, up);
+            else
+                gu_kernel_xmad<8, FUSED><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, gate, up);
+            break;
         case 13: gu_kernel_xmad<13, FUSED><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, gate, up); break;
         case 14:
             if (L.n_embd <= 2048) gu_kernel_xmad<14, FUSED, 4><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, gate, up);
@@ -1342,8 +1795,16 @@ inline void launch_down(const NativeExpertLayout& L, long long grid_groups, cuda
         const dim3 grid(unsigned((L.n_embd + DRB - 1) / DRB), unsigned(grid_groups));
         down_b32_kernel_xmad<20><<<grid, THREADS, down_b32_smem_bytes(L.n_ff), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else {
-        const dim3 grid(unsigned((L.n_embd + DRB - 1) / DRB), unsigned(grid_groups));
-        down_b32_kernel_xmad<8><<<grid, THREADS, down_b32_smem_bytes(L.n_ff), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        if (L.n_ff == 512 && L.down_off % 16 == 0 && L.d_row % 16 == 0) {
+            const dim3 grid(unsigned((L.n_embd + DRB_Q8 - 1) / DRB_Q8), unsigned(grid_groups));
+            down_q8_512_kernel_sm60<<<grid, 256, down_q8_smem_bytes(L.n_ff), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        } else if (L.n_ff % 64 == 0 && L.down_off % 8 == 0 && L.d_row % 8 == 0) {
+            const dim3 grid(unsigned((L.n_embd + DRB_Q8 - 1) / DRB_Q8), unsigned(grid_groups));
+            down_q8_gen_kernel_sm60<<<grid, 256, down_q8_smem_bytes(L.n_ff), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        } else {
+            const dim3 grid(unsigned((L.n_embd + DRB - 1) / DRB), unsigned(grid_groups));
+            down_b32_kernel_xmad<8><<<grid, THREADS, down_b32_smem_bytes(L.n_ff), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-# Files modified/added by 02-p100-sm60-q4lite-kernels.patch (30 files: all P100 sm_60 kernels + Qwen4 DFlash2 + GP100 HFMA2 + AVX2 Q6_K/Q8_0 + sm_60 Q8_0/IQ2/IQ3)
+# Files modified/added by 02-p100-sm60-q4lite-kernels.patch (32 files: all P100 sm_60 kernels + Qwen4 DFlash2 + GP100 HFMA2 + AVX2 Q6_K/Q8_0 + sm_60 Q8_0/IQ2/IQ3 + Q8_0 in-place + sm_60 HFMA2 FlashDecoding int8 attn)
 M	engine/include/strata/core/dflash2.hpp
 M	engine/include/strata/kernels/dflash2.hpp
 M	engine/include/strata/kernels/dp4a.hpp
@@ -9,6 +9,8 @@ M	engine/src/core/dflash2_parity.cpp
 M	engine/src/core/dflash2_ring_test.cpp
 M	engine/src/core/layer.cpp
 M	engine/src/core/mtp.cpp
+M	engine/src/core/native_dense.cpp
+M	engine/src/core/native_head.cpp
 M	engine/src/core/verify.cpp
 M	engine/src/kernels/cpu/kq_avx2.cpp
 M	engine/src/kernels/cpu/kq_dots_avx2.cpp
@@ -20,6 +22,9 @@ M	engine/src/kernels/cuda/iq_kernels.cu
 A	engine/src/kernels/cuda/kq_dense_sm60.cuh
 A	engine/src/kernels/cuda/kq_expert_sm60.cuh
 M	engine/src/kernels/cuda/native_mmvq.cu
+A	engine/src/kernels/cuda/q8_sm60.cuh
+A	engine/src/kernels/cuda/qsa_attn_sm60.cuh
+M	engine/src/kernels/cuda/qsa_decode_attn.cu
 M	engine/src/kernels/cuda/qsa_pattn.cu
 M	engine/src/kernels/cuda/qsa_select.cu
 M	engine/src/kernels/cuda/verify_kernels.cu
@@ -29,6 +34,19 @@ M	engine/src/program/generate.cpp
 M	engine/src/quant/x86/dot_avx2.cpp
 M	terminal/strata_control/q36_types.py
 M	terminal/tools/qwen4_intake.py
+
+# Subset modified/added by 05-qwen4-q8-mtp1207-sm60-hfma2-flashattn.patch (11 files: incremental patch on top of 04 adding Q8_0 in-place packing, GR_Q8=12 packed HFMA2 HC, pipelined LDG.128 Q8_0 experts, and sm_60 HFMA2 FlashDecoding Split-K int8 attention)
+M	engine/src/core/dflash2.cpp
+M	engine/src/core/mtp.cpp
+M	engine/src/core/native_dense.cpp
+M	engine/src/core/native_head.cpp
+M	engine/src/kernels/cuda/fused_gr.cu
+M	engine/src/kernels/cuda/kq_expert_sm60.cuh
+M	engine/src/kernels/cuda/native_mmvq.cu
+M	engine/src/kernels/cuda/q8_sm60.cuh
+A	engine/src/kernels/cuda/qsa_attn_sm60.cuh
+M	engine/src/kernels/cuda/qsa_decode_attn.cu
+M	engine/src/program/generate.cpp
 
 # Subset modified by 04-qwen4-q8-iq-sm60-avx2.patch (8 files: incremental patch on top of 03 adding Q8_0 AVX2/sm_60 + IQ2/IQ3 sm_60)
 M	engine/src/kernels/cpu/kq_avx2.cpp

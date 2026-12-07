@@ -130,3 +130,30 @@ All runs use `--max-context 262144 --kv int8 --kv-resident 20480`, `Q8_0` engram
   - `Q8_0` Stock (no new Q8 kernels): **76.2 floor / 109.2 med / 101.0 avg / 115.6 max** (`1,069.4` / `1,178.7` pp)
   - **`Q8_0` Optimized (`vr32`)**: **79.7 floor / 113.2 med / 104.4 avg / 121.8 max** (`1,072.9` / `1,179.6` pp, **+2.4% floor** and **-4.6% avg** vs `UD-Q6_K_XL`)
 - **Live serving (`qwen4-q8`, `--vram-reserve-mib 192`):** `102.7–116.1 tok/s` greedy code decode, valid OpenAI `tool_calls` (`get_weather`), **61,961-token** (`1,184.6 tok/s` pp) and **77,670-token** (`1,179.6 tok/s` pp) needle tests passed (`PASS`).
+
+---
+
+## 7. 2026-12-07 Session 2 Update: Dec 7 Unsloth MTP (`IQ4_NL`) + `Q8_0` In-Place & GP100 `HFMA2` FlashDecoding (`05-qwen4-q8-mtp1207-sm60-hfma2-flashattn.patch`)
+
+### 7.1 Dec 7 MTP Source & Format (`rt-iq4nl`)
+- **Weights source:** [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (Unsloth's Dec 7 official MTP update, matching `Qwen/Qwen4-35B-A3B` Dec 7 commit `e45bb952`).
+- **Quantization:** Packed with `terminal/tools/qwen4_mtp_rt.py --experts iq4_nl` into **`rt-iq4nl/`** (**`IQ4_NL` (`gu_type=20, d_type=20`, 432 MiB)** routed experts) paired with `--mtp-q4 all` (**`Q4_0`** 9 dense projections + 40K draft head, `44.5 MiB` read per draft step) and `--spec 6 --spec-min-p 0.70`, `STRATA_SPEC_COST=0`.
+
+### 7.2 New Pascal `sm_60` Kernels
+19. **Zero-VRAM `Q8_0` in-place `[qs | d]` packing + `LDG.128` XMAD dense/LM-head GEMV (`q8_sm60.cuh`, `native_mmvq.cu`, `native_head.cpp`, `mtp.cpp`, `dflash2.cpp`, `generate.cpp`, `STRATA_Q8_INPLACE=1`):**
+    - Repacks `Q8_0` matrices in-place (`+0.0 MiB` VRAM, preserving 515.3 MiB output head and dense weights) into 16B-aligned `[qs | d]` layout for `LDG.128` XMAD GEMV (+31% LM head speedup, up to `582 GB/s`).
+20. **Packed `HFMA2` `Q8_0` Hyper-Connection kernels (`fused_gr.cu`, `native_dense.cpp`, `STRATA_GR_Q8_SM60=12`):**
+    - Host `[qs | d]` in-place repacking + `LDG.128` + `HFMA2` Hyper-Connection read/write (`1.4–2.04×` faster, `rel_rms = 8.9e-6`).
+21. **Software-pipelined `LDG.128` `Q8_0` GPU expert kernels (`kq_expert_sm60.cuh`, `STRATA_KQ_EXPERT_SM60=1`):**
+    - 544B `LDG.128` + `XMAD` pipeline with 0 spills (`474 GB/s` gate/up, `410 GB/s` down).
+22. **Pascal `sm_60` `HFMA2` FlashDecoding Split-K `int8` decode attention (`qsa_attn_sm60.cuh`, `qsa_decode_attn.cu`, `STRATA_ATTN_SM60_HFMA2=1`):**
+    - Half-warp (`LDG.128`) Q·K with 5-inst `PRMT+HADD2` `int8->half2` dequant + `HFMA2`, split-K online softmax keeping partials in L2 (`<= 128` splits), 1 warp/cell (`LDG.64`) `HFMA2` P·V folded to FP32 per tile, and 8-block/head coalesced merge.
+    - **`qsa_rows_bench` (P100, uncontended):** MTP dense `cap=32768` `T=1`: `307.9 → 134.7 µs` (**2.29×**), `T=4`: `995.3 → 433.4 µs` (**2.30×**); QSA sparse `cap=2051` `T=1`: `35.8 → 27.0 µs` (**1.33×**), `T=4`: `76.6 → 45.9 µs` (**1.67×**).
+23. **Always-on multi-CTA QSA selection (`STRATA_SELECT_LONG_AT=0`) + `--vram-reserve-mib 256`:**
+    - `LONG` selection beats `OLD` starting at 8K (`0.87` vs `2.02 ms` at 64K; `1.12` vs `3.42 ms` at 128K; `1.61` vs `6.04 ms` at 256K) and captures only a single CUDA graph set (~90 MiB VRAM saved, **0 recaptures** through 128K+ ctx).
+
+### 7.3 Long-Context & Parity Results (`qwen4-q8` + Dec 7 MTP)
+- **Parity:** `kv_stream_parity` (**PASS**, 0 failures), `kv_window_parity` (**PASS**, 11,402 CUDA graph windows, 0 failures), `batch_rows_parity` (**PASS** across 1/3/8 rows), standalone FP32 check `rel_rms = 9.5e-4 – 1.1e-3` (`2.65e-3` stress).
+- **Short code / prose sanity (`bench_mtp1207.py --quick`):** `102.8 tok/s avg` (`118.6` / `111.6` code, `78.2` prose).
+- **64K → 70K (`64,121` in + `6,144` out):** `1,179.8 tok/s` prefill, **`95.2 tok/s`** decode (`94.4` thinking / `97.6` answer, up from `92.3`).
+- **128K → 130K (`128,229` in + `2,048` out):** `1,125.1 tok/s` prefill, **`95.4 tok/s`** decode (`96.9` thinking with `72.8%` draft acc / `91.1` answer, `93.4%` KV VRAM hits, `3,430` cached experts, 0 recaptures).
