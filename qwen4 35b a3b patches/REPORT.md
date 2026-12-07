@@ -152,8 +152,22 @@ All runs use `--max-context 262144 --kv int8 --kv-resident 20480`, `Q8_0` engram
 23. **Always-on multi-CTA QSA selection (`STRATA_SELECT_LONG_AT=0`) + `--vram-reserve-mib 256`:**
     - `LONG` selection beats `OLD` starting at 8K (`0.87` vs `2.02 ms` at 64K; `1.12` vs `3.42 ms` at 128K; `1.61` vs `6.04 ms` at 256K) and captures only a single CUDA graph set (~90 MiB VRAM saved, **0 recaptures** through 128K+ ctx).
 
-### 7.3 Long-Context & Parity Results (`qwen4-q8` + Dec 7 MTP)
+### 7.3 Original MTP (Dec 4) vs RadixArk DFlash2 vs Dec 7 Unsloth MTP & Long-Context Results
+
+#### Apples-to-Apples 6-Case 256K Suite (`bench_mtp1207.py` + `REPORT.md` §4.1 `Prior MTP` reference)
+
+| Setup | Quant / Mode | Case 1 (Code) | Case 2 (Code) | Case 3 (Prose) | Case 4 (Think+Code) | Case 5 (~10K) | Case 6 (~18K) | Floor / Med / Avg / Max | Draft Acc |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|
+| **Original MTP (Dec 4, Q8 engram)** | `UD-Q4_K_XL`, sampled | `103.8` | `106.7` | `82.5` | `106.3` | `90.8` | `103.7` | `82.5 / 103.8 / 99.0 / 106.7` | `73.2%` |
+| **RadixArk DFlash2 (Q8 engram)** | `UD-Q4_K_XL`, sampled | `131.3` | `118.0` | `81.0` | `117.0` | `95.1` | `110.0` | `81.0 / 117.0 / 108.7 / 131.3` | `66.7%` |
+| **RadixArk DFlash2 (`04`+`05` kernels, BF16 engram)** | `Q8_0`, greedy | `122.4` | `115.5` | `81.1` | `114.6` | `93.1` | `102.3` | `81.1 / 114.6 / 104.8 / 122.4` | `71.9%` |
+| **RadixArk DFlash2 (`04`+`05` kernels, BF16 engram)** | `Q8_0`, sampled | `118.9` | `121.6` | `80.4` | `116.6` | `90.4` | `97.5` | `80.4 / 116.6 / 104.2 / 121.6` | `69.8%` |
+| **Dec 7 Unsloth MTP `rt-iq4nl` (`--spec 6 --spec-min-p 0.70`)** | **`Q8_0`, greedy** | `110.8` | `118.0` | **`82.8`** | `108.1` | **`105.9`** | **`119.9`** | **`82.8 / 110.8 / 107.6 / 119.9`** | `71.7%` |
+| **Dec 7 Unsloth MTP `rt-iq4nl` (`--spec 6 --spec-min-p 0.70`)** | **`Q8_0`, sampled** | `116.6` | `118.7` | **`82.2`** | `104.2` | **`98.9`** | **`120.1`** | **`82.2 / 116.6 / 106.8 / 120.1`** | `71.9%` |
+
+#### Long-Context & Attention Parity (`qwen4-q8` + Dec 7 MTP)
 - **Parity:** `kv_stream_parity` (**PASS**, 0 failures), `kv_window_parity` (**PASS**, 11,402 CUDA graph windows, 0 failures), `batch_rows_parity` (**PASS** across 1/3/8 rows), standalone FP32 check `rel_rms = 9.5e-4 – 1.1e-3` (`2.65e-3` stress).
-- **Short code / prose sanity (`bench_mtp1207.py --quick`):** `102.8 tok/s avg` (`118.6` / `111.6` code, `78.2` prose).
-- **64K → 70K (`64,121` in + `6,144` out):** `1,179.8 tok/s` prefill, **`95.2 tok/s`** decode (`94.4` thinking / `97.6` answer, up from `92.3`).
+- **Short code / prose sanity (`attn_sm60_check`, with `STRATA_ATTN_SM60_HFMA2=1` + `STRATA_SELECT_LONG_AT=0`):** `102.8 tok/s avg` (`118.6` / `111.6` code, `78.2` prose).
+- **64K → 70K (`64,121` in + `6,144` out):** `1,179.8 tok/s` prefill, **`95.2 tok/s`** decode (`94.4` thinking / `97.6` answer, up from `92.3` before `HFMA2` attention & `SELECT_LONG_AT=0`).
+- **64K → 97K (`64,250` in + `32,768` out):** `1,177.0 tok/s` prefill, **`95.7 tok/s`** decode (`93.0` thinking / `105.0` answer, `70.7%` draft acc, `94.7%` KV VRAM hits).
 - **128K → 130K (`128,229` in + `2,048` out):** `1,125.1 tok/s` prefill, **`95.4 tok/s`** decode (`96.9` thinking with `72.8%` draft acc / `91.1` answer, `93.4%` KV VRAM hits, `3,430` cached experts, 0 recaptures).

@@ -41,7 +41,26 @@ Measured on the 6-case 256K-context suite (`--max-context 262144 --kv int8 --kv-
 | ~18K-token prompt (16,049 tok / 400 dec) | `109.6` dec (`1,180.9` pp) | `103.2` dec (`1,178.7` pp) | **`100.5` dec (`1,179.6` pp)** | **-8.3% dec / -0.1% pp** |
 | **6-Case Summary** | **77.8 floor / 120.3 med / 109.5 avg** | **76.2 floor / 109.2 med / 101.0 avg** | **79.7 floor / 113.2 med / 104.4 avg** | **-4.6% avg (+2.4% floor)** |
 
-*(Production config `run/qwen4-35b-q8_0.json` uses `--vram-reserve-mib 192` → `3,498 / 10,240` VRAM expert slots, leaving `223 MiB` VRAM free and zero CUDA graph evictions even past 60K+ context. Under default sampling, `Q8_0` measured `99.4–101.2 avg / 75.9–78.0 floor` vs `UD-Q6_K_XL` BF16-engram `104.5 avg / 74.6 floor`.)*
+*(Current production `run/qwen4-35b-q8_0.json` switches `Q8_0` to Unsloth's **Dec 7 MTP** `rt-iq4nl` + `STRATA_Q8_INPLACE=1` + `STRATA_GR_Q8_SM60=12` + pipelined `LDG.128` experts + `STRATA_ATTN_SM60_HFMA2=1` + `STRATA_SELECT_LONG_AT=0` + `--vram-reserve-mib 256` → `3,430 / 10,240` VRAM slots, ~`144 MiB` free VRAM past `128K+` context, `0` graph recaptures.)*
+
+### Drafter Comparison: Original MTP (Dec 4) vs RadixArk DFlash2 vs Dec 7 Unsloth MTP (`IQ4_NL` + `Q4_0`)
+
+All tests on 1× Tesla P100 (`1328/715 MHz`), `256K` context (`int8` KV streaming), 6-case `256K` suite:
+
+| Setup | Quant / Mode | Floor (Prose) | Median | 6-Case Avg | Max | ~10K Prompt Dec | ~18K Prompt Dec | Draft Acc |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Original MTP (Dec 4, Q8 engram)** | `UD-Q4_K_XL`, sampled | `82.5` | `103.8` | `99.0 tok/s` | `106.7` | `90.8` | `103.7` | `73.2%` |
+| **RadixArk DFlash2 (Q8 engram)** | `UD-Q4_K_XL`, sampled | `81.0` | `117.0` | `108.7 tok/s` | `131.3` | `95.1` | `110.0` | `66.7%` |
+| **RadixArk DFlash2 (BF16 engram + new kernels)** | `Q8_0`, greedy | `81.1` | `114.6` | `104.8 tok/s` | `122.4` | `93.1` | `102.3` | `71.9%` |
+| **RadixArk DFlash2 (BF16 engram + new kernels)** | `Q8_0`, sampled | `80.4` | `116.6` | `104.2 tok/s` | `121.6` | `90.4` | `97.5` | `69.8%` |
+| **Dec 7 Unsloth MTP `rt-iq4nl` (`--spec 6 --spec-min-p 0.70`)** | **`Q8_0`, greedy** | **`82.8`** | `110.8` | **`107.6 tok/s`** | `119.9` | **`105.9`** | **`119.9`** | `71.7%` |
+| **Dec 7 Unsloth MTP `rt-iq4nl` (`--spec 6 --spec-min-p 0.70`)** | **`Q8_0`, sampled** | **`82.2`** | **`116.6`** | **`106.8 tok/s`** | `120.1` | **`98.9`** | **`120.1`** | `71.9%` |
+
+- **Takeaway:** On `Q8_0`, switching from `DFlash2` to Unsloth's **Dec 7 MTP (`IQ4_NL` + `--mtp-q4 all`)** raised the 6-case average (`104.8 → 107.6 tok/s` greedy, `104.2 → 106.8 tok/s` sampled), lifted prose floor (`80.4 → 82.2` / `81.1 → 82.8`), and gave a **+10–23% jump at 10K–18K prompts** (`97.5 → 120.1 tok/s` sampled at 18K, `82.0%` greedy draft acceptance) — making full lossless `Q8_0` + Dec 7 MTP nearly match `UD-Q4_K_XL` + DFlash2 (`107.6 vs 108.7 tok/s`) and beat `UD-Q4_K_XL` + Original Dec 4 MTP (`99.0 tok/s`).
+- **Sustained Long-Context Decode (`Q8_0` + Dec 7 MTP + `STRATA_ATTN_SM60_HFMA2=1` + `STRATA_SELECT_LONG_AT=0`):**
+  - **64K → 70K** (`64,121` in + `6,144` out): **`95.2 tok/s`** (`94.4` thinking / `97.6` answer, `1,179.8 tok/s` prefill; up from `92.3` before `HFMA2` attention & `SELECT_LONG_AT=0`).
+  - **64K → 97K** (`64,250` in + `32,768` out): **`95.7 tok/s`** overall (`93.0` reasoning / `105.0` answer, `70.7%` draft acc, `94.7%` KV VRAM hits).
+  - **128K → 130K** (`128,229` in + `2,048` out): **`95.4 tok/s`** (`96.9` thinking with `72.8%` draft acc / `91.1` answer, `93.4%` KV VRAM hits, `1,125.1 tok/s` prefill).
 
 ### Quality, Parity & Live Functional Verification
 - **Unit parity tests (100% PASS):**
