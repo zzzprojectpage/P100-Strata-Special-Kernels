@@ -1,4 +1,4 @@
-# Files modified/added by 02-p100-sm60-q4lite-kernels.patch (28 files: all P100 sm_60 kernels + Qwen4 DFlash2 + GP100 HFMA2 + AVX2 Q6_K)
+# Files modified/added by 02-p100-sm60-q4lite-kernels.patch (30 files: all P100 sm_60 kernels + Qwen4 DFlash2 + GP100 HFMA2 + AVX2 Q6_K/Q8_0 + sm_60 Q8_0/IQ2/IQ3)
 M	engine/include/strata/core/dflash2.hpp
 M	engine/include/strata/kernels/dflash2.hpp
 M	engine/include/strata/kernels/dp4a.hpp
@@ -27,6 +27,18 @@ M	engine/src/prefill/gemm.cu
 M	engine/src/prefill/prefill.cpp
 M	engine/src/program/generate.cpp
 M	engine/src/quant/x86/dot_avx2.cpp
+M	terminal/strata_control/q36_types.py
+M	terminal/tools/qwen4_intake.py
+
+# Subset modified by 04-qwen4-q8-iq-sm60-avx2.patch (8 files: incremental patch on top of 03 adding Q8_0 AVX2/sm_60 + IQ2/IQ3 sm_60)
+M	engine/src/kernels/cpu/kq_avx2.cpp
+M	engine/src/kernels/cpu/kq_dots_avx2.cpp
+M	engine/src/kernels/cpu/kq_dots_avx2.hpp
+M	engine/src/kernels/cpu/native_expert.cpp
+M	engine/src/kernels/cuda/iq_kernels.cu
+M	engine/src/kernels/cuda/kq_expert_sm60.cuh
+M	terminal/strata_control/q36_types.py
+M	terminal/tools/qwen4_intake.py
 
 # Subset modified by 03-qwen4-dflash2-hfma2-avx2-q6k.patch (15 files: incremental patch on top of prior 14-file P100 sm_60 patch)
 M	engine/include/strata/core/dflash2.hpp

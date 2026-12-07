@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Plug-and-play Tesla P100 (sm_60) installer for Qwen4-35B-A3B (UD-Q4_K_XL or
-# UD-Q6_K_XL) + Q8_0 Engram in RAM + RadixArk DFlash2 on Niko1221/Strata v0.2.25.
+# Plug-and-play Tesla P100 (sm_60) installer for Qwen4-35B-A3B (UD-Q4_K_XL,
+# UD-Q6_K_XL, or Q8_0) + Q8_0 Engram in RAM + RadixArk DFlash2 on Niko1221/Strata v0.2.25.
 #
 # Credits:
 #   - Strata engine & Qwen4 q4_lite support: Niko (https://github.com/Niko1221/Strata)
@@ -13,9 +13,9 @@
 #   ./setup_qwen4_p100.sh [options]
 #
 # Options:
-#   --quant q4|q6        Which Unsloth quant to install: q4 (UD-Q4_K_XL, default) or q6 (UD-Q6_K_XL)
+#   --quant q4|q6|q8     Which Unsloth quant to install: q4 (UD-Q4_K_XL, default), q6 (UD-Q6_K_XL), or q8 (Q8_0)
 #   --strata-dir DIR     Where to clone & build Strata (default: ~/Strata-qwen4)
-#   --data-dir DIR       Where to store model/pack/DFlash2/config (default: ~/strata-data/qwen4-35b-<quant>kxl)
+#   --data-dir DIR       Where to store model/pack/DFlash2/config (default: ~/strata-data/qwen4-35b-<quant>)
 #   --cuda-dir DIR       Path to CUDA 12.x toolkit root (auto-detected if omitted)
 #   --gpu INDEX          CUDA GPU index under PCI_BUS_ID order (default: 0)
 #   --port PORT          Default server port for generated config (default: 8081)
@@ -66,6 +66,7 @@ done
 case "$QUANT" in
   q4|Q4|q4_k_xl|ud-q4_k_xl|UD-Q4_K_XL)
     QUANT_TAG="q4"
+    DEFAULT_SUBDIR="qwen4-35b-q4kxl"
     HF_DIR="UD-Q4_K_XL"
     SHARD1_REL="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
     TRUNK_NAME="qwen4-35b-a3b-ud-q4kxl-trunk40.gguf"
@@ -75,6 +76,7 @@ case "$QUANT" in
     ;;
   q6|Q6|q6_k_xl|ud-q6_k_xl|UD-Q6_K_XL)
     QUANT_TAG="q6"
+    DEFAULT_SUBDIR="qwen4-35b-q6kxl"
     HF_DIR="UD-Q6_K_XL"
     SHARD1_REL="UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
     TRUNK_NAME="qwen4-35b-a3b-ud-q6kxl-trunk40.gguf"
@@ -82,13 +84,23 @@ case "$QUANT" in
     TPL_NAME="qwen4-35b-q6kxl.json"
     TPL_PLACEHOLDER="/path/to/qwen4-35b-q6kxl"
     ;;
+  q8|Q8|q8_0|Q8_0)
+    QUANT_TAG="q8"
+    DEFAULT_SUBDIR="qwen4-35b-q8_0"
+    HF_DIR="Q8_0"
+    SHARD1_REL="Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+    TRUNK_NAME="qwen4-35b-a3b-q8_0-trunk40.gguf"
+    PACK_SUB="q8_0"
+    TPL_NAME="qwen4-35b-q8_0.json"
+    TPL_PLACEHOLDER="/path/to/qwen4-35b-q8_0"
+    ;;
   *)
-    echo "ERROR: Unsupported --quant '$QUANT'. Use 'q4' (UD-Q4_K_XL) or 'q6' (UD-Q6_K_XL)." >&2
+    echo "ERROR: Unsupported --quant '$QUANT'. Use 'q4' (UD-Q4_K_XL), 'q6' (UD-Q6_K_XL), or 'q8' (Q8_0)." >&2
     exit 1
     ;;
 esac
 
-[[ -z "$DATA_DIR" ]] && DATA_DIR="$HOME/strata-data/qwen4-35b-${QUANT_TAG}kxl"
+[[ -z "$DATA_DIR" ]] && DATA_DIR="$HOME/strata-data/$DEFAULT_SUBDIR"
 STRATA_DIR="$(realpath -m "$STRATA_DIR")"
 DATA_DIR="$(realpath -m "$DATA_DIR")"
 
@@ -149,7 +161,8 @@ done
 # 2. Clone Niko1221/Strata at v0.2.25 and apply the combined P100 Qwen4 patch
 # ---------------------------------------------------------------------------
 FULL_PATCH="$SCRIPT_DIR/patches/strata-0.2.25-qwen4-p100-full.patch"
-INCR_PATCH="$SCRIPT_DIR/patches/03-qwen4-dflash2-hfma2-avx2-q6k.patch"
+INCR_PATCH3="$SCRIPT_DIR/patches/03-qwen4-dflash2-hfma2-avx2-q6k.patch"
+INCR_PATCH4="$SCRIPT_DIR/patches/04-qwen4-q8-iq-sm60-avx2.patch"
 if [[ ! -f "$FULL_PATCH" ]]; then
   echo "ERROR: Patch not found at $FULL_PATCH" >&2
   exit 1
@@ -161,11 +174,15 @@ if [[ ! -d "$STRATA_DIR/.git" ]]; then
 fi
 
 cd "$STRATA_DIR"
-if grep -q "gemm4_sm60_hfma2_kernel" engine/src/kernels/cuda/dflash2.cu 2>/dev/null; then
-  echo "      Full P100 + DFlash2 HFMA2 + AVX2 Q6_K patch already applied in $STRATA_DIR — skipping."
-elif [[ -f "engine/src/kernels/cuda/kq_expert_sm60.cuh" && -f "$INCR_PATCH" ]]; then
-  git apply --whitespace=nowarn "$INCR_PATCH"
-  echo "      Upgraded existing P100 checkout with 03-qwen4-dflash2-hfma2-avx2-q6k.patch."
+if grep -q "q8_0_gu_rows_avx2" engine/src/kernels/cpu/kq_dots_avx2.cpp 2>/dev/null; then
+  echo "      Full P100 + DFlash2 HFMA2 + AVX2 Q6_K/Q8_0 + sm_60 Q8_0/IQ2/IQ3 patch already applied in $STRATA_DIR — skipping."
+elif grep -q "gemm4_sm60_hfma2_kernel" engine/src/kernels/cuda/dflash2.cu 2>/dev/null && [[ -f "$INCR_PATCH4" ]]; then
+  git apply --whitespace=nowarn "$INCR_PATCH4"
+  echo "      Upgraded existing P100 checkout with 04-qwen4-q8-iq-sm60-avx2.patch."
+elif [[ -f "engine/src/kernels/cuda/kq_expert_sm60.cuh" && -f "$INCR_PATCH3" && -f "$INCR_PATCH4" ]]; then
+  git apply --whitespace=nowarn "$INCR_PATCH3"
+  git apply --whitespace=nowarn "$INCR_PATCH4"
+  echo "      Upgraded existing P100 checkout with 03 + 04 patches."
 else
   git checkout -B qwen4-p100
   git apply --whitespace=nowarn "$FULL_PATCH"
@@ -210,7 +227,8 @@ if [[ $WITH_TESTS -eq 1 ]]; then
   "$NINJA" -C "$STRATA_DIR/build-q4lite-sm60" \
     native_expert_parity native_dense_parity native_dense_types_parity \
     qsa_pattn_parity qsa_select_long_parity qsa_select_bench \
-    dflash2_q4_parity dflash2_parity dflash2_ring_test -j "$JOBS"
+    dflash2_q4_parity dflash2_parity dflash2_ring_test \
+    kq_dots_avx2_test kq_cpu_bench -j "$JOBS"
 fi
 
 if [[ $WITH_VISION -eq 1 ]]; then

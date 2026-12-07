@@ -8,6 +8,7 @@
 
 #include <immintrin.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -182,26 +183,262 @@ void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, fl
 }
 
 // ============================================================================================================================================
-// Q8_0 x Q8_0
+// Q8_0 x Q8_0 (bit-identical to dot_q8_0_q8_0_opt for every nt=1..8)
 // ============================================================================================================================================
-void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, float* res) {
-    const uint8_t* xr = (const uint8_t*)x;
+namespace {
+
+constexpr int kQ8MaxT = 8;
+constexpr int kQ8MaxNb = 128;   // up to n = 4096 (Q4-lite: n_embd=2048 -> nb=64, n_ff=512 -> nb=16)
+
+// Interleaved L1-resident activation pack: a_qs[i * NT + t] (32B aligned), a_d[i * DSTR + t] (pre-converted float scales).
+template<int NT, int DSTR = (NT >= 5 ? 8 : (NT == 4 ? 4 : NT))>
+inline void q8_0_pack_act(int nb, const void* const* act, __m256i* a_qs, float* a_d) {
+    for (int i = 0; i < nb; ++i) {
+        for (int t = 0; t < NT; ++t) {
+            const uint8_t* yb = (const uint8_t*)act[t] + (size_t)i * 34;
+            _mm256_store_si256(a_qs + i * NT + t, ld256(yb + 2));
+            a_d[i * DSTR + t] = h2f(ld16(yb));
+        }
+        for (int t = NT; t < DSTR; ++t) a_d[i * DSTR + t] = 0.0f;
+    }
+}
+
+// Single row x NT tokens (reads weight row once, aligned L1D activations, vectorized scale mul -> memory-broadcast).
+template<int NT, int DSTR = (NT >= 5 ? 8 : (NT == 4 ? 4 : NT))>
+inline void q8_0_row1_packed(const uint8_t* xr, int nb, const __m256i* a_qs, const float* a_d, float* res) {
     const __m256i ones = _mm256_set1_epi16(1);
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int n = (nt - t0) < 4 ? (nt - t0) : 4;
-        __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
-        for (int i = 0; i < nb; ++i) {
-            const uint8_t* xb = xr + (size_t)i * 34;
-            const __m256i w = ld256(xb + 2);
-            const __m256i aw = _mm256_sign_epi8(w, w);          // |w| (128 for -128, read as unsigned)
-            const float dw = h2f(ld16(xb));
-            for (int t = 0; t < n; ++t) {
-                const uint8_t* yb = (const uint8_t*)act[t0 + t] + (size_t)i * 34;
-                const __m256i sy = _mm256_sign_epi8(ld256(yb + 2), w);   // y with the sign of w (-128 under a negative w wraps)
-                acc[t] = acc_step(acc[t], dw * h2f(ld16(yb)), _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sy), ones));
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = xr + (size_t)i * 34;
+        if ((i & 1) == 0 && i + 8 < nb) _mm_prefetch((const char*)(xb + 8 * 34), _MM_HINT_T0);
+        const __m256i w = ld256(xb + 2);
+        const __m256i aw = _mm256_sign_epi8(w, w);
+        const float dw = h2f(ld16(xb));
+        const __m256i* y_i = a_qs + i * NT;
+        const float* d_i = a_d + i * DSTR;
+        if constexpr (NT >= 5) {
+            alignas(32) float D[8];
+            _mm256_store_ps(D, _mm256_mul_ps(_mm256_set1_ps(dw), _mm256_load_ps(d_i)));
+            for (int t = 0; t < NT; ++t) {
+                const __m256i sy = _mm256_sign_epi8(_mm256_load_si256(y_i + t), w);
+                const __m256 dv = _mm256_broadcast_ss(D + t);
+                acc[t] = _mm256_fmadd_ps(dv, _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(aw, sy), ones)), acc[t]);
+            }
+        } else if constexpr (NT == 4) {
+            alignas(16) float D[4];
+            _mm_store_ps(D, _mm_mul_ps(_mm_set1_ps(dw), _mm_load_ps(d_i)));
+            for (int t = 0; t < 4; ++t) {
+                const __m256i sy = _mm256_sign_epi8(_mm256_load_si256(y_i + t), w);
+                const __m256 dv = _mm256_broadcast_ss(D + t);
+                acc[t] = _mm256_fmadd_ps(dv, _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(aw, sy), ones)), acc[t]);
+            }
+        } else {
+            for (int t = 0; t < NT; ++t) {
+                const __m256i sy = _mm256_sign_epi8(_mm256_load_si256(y_i + t), w);
+                acc[t] = acc_step(acc[t], dw * d_i[t], _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sy), ones));
             }
         }
-        for (int t = 0; t < n; ++t) res[t0 + t] = tree8(acc[t]);
+    }
+    for (int t = 0; t < NT; ++t) res[t] = tree8(acc[t]);
+}
+
+// Two rows x NT tokens (NT <= 4): shares activation loads y_i[t] and d_i[t] across 2 weight rows & hides 5-cycle Haswell FMA latency!
+template<int NT, int DSTR = (NT >= 5 ? 8 : (NT == 4 ? 4 : NT))>
+inline void q8_0_row2_packed(const uint8_t* xr0, const uint8_t* xr1, int nb, const __m256i* a_qs, const float* a_d,
+                             float* res0, float* res1) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc0[NT], acc1[NT];
+    for (int t = 0; t < NT; ++t) {
+        acc0[t] = _mm256_setzero_ps();
+        acc1[t] = _mm256_setzero_ps();
+    }
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb0 = xr0 + (size_t)i * 34;
+        const uint8_t* xb1 = xr1 + (size_t)i * 34;
+        if ((i & 1) == 0 && i + 8 < nb) {
+            _mm_prefetch((const char*)(xb0 + 8 * 34), _MM_HINT_T0);
+            _mm_prefetch((const char*)(xb1 + 8 * 34), _MM_HINT_T0);
+        }
+        const __m256i w0 = ld256(xb0 + 2);
+        const __m256i w1 = ld256(xb1 + 2);
+        const __m256i aw0 = _mm256_sign_epi8(w0, w0);
+        const __m256i aw1 = _mm256_sign_epi8(w1, w1);
+        const float dw0 = h2f(ld16(xb0));
+        const float dw1 = h2f(ld16(xb1));
+        const __m256i* y_i = a_qs + i * NT;
+        const float* d_i = a_d + i * DSTR;
+        if constexpr (NT == 4) {
+            alignas(16) float D0[4], D1[4];
+            const __m128 dv = _mm_load_ps(d_i);
+            _mm_store_ps(D0, _mm_mul_ps(_mm_set1_ps(dw0), dv));
+            _mm_store_ps(D1, _mm_mul_ps(_mm_set1_ps(dw1), dv));
+            for (int t = 0; t < 4; ++t) {
+                const __m256i yv = _mm256_load_si256(y_i + t);
+                const __m256i sy0 = _mm256_sign_epi8(yv, w0);
+                const __m256i sy1 = _mm256_sign_epi8(yv, w1);
+                acc0[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(D0 + t), _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(aw0, sy0), ones)), acc0[t]);
+                acc1[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(D1 + t), _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(aw1, sy1), ones)), acc1[t]);
+            }
+        } else {
+            for (int t = 0; t < NT; ++t) {
+                const __m256i yv = _mm256_load_si256(y_i + t);
+                const float dy = d_i[t];
+                const __m256i sy0 = _mm256_sign_epi8(yv, w0);
+                const __m256i sy1 = _mm256_sign_epi8(yv, w1);
+                acc0[t] = acc_step(acc0[t], dw0 * dy, _mm256_madd_epi16(_mm256_maddubs_epi16(aw0, sy0), ones));
+                acc1[t] = acc_step(acc1[t], dw1 * dy, _mm256_madd_epi16(_mm256_maddubs_epi16(aw1, sy1), ones));
+            }
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        res0[t] = tree8(acc0[t]);
+        res1[t] = tree8(acc1[t]);
+    }
+}
+
+template<int NT>
+inline void q8_0_gu_chunk(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const void* const* act,
+                          float* const* ff, int r0, int r1) {
+    constexpr int DSTR = (NT >= 5 ? 8 : (NT == 4 ? 4 : NT));
+    alignas(32) __m256i a_qs[kQ8MaxNb * NT];
+    alignas(32) float a_d[kQ8MaxNb * DSTR];
+    q8_0_pack_act<NT, DSTR>(nb, act, a_qs, a_d);
+    float g[NT], u[NT];
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* gr = blob + (size_t)r * gu_row;
+        const uint8_t* ur = blob + up_off + (size_t)r * gu_row;
+        if constexpr (NT <= 4) {
+            q8_0_row2_packed<NT, DSTR>(gr, ur, nb, a_qs, a_d, g, u);
+        } else {
+            q8_0_row1_packed<NT, DSTR>(gr, nb, a_qs, a_d, g);
+            q8_0_row1_packed<NT, DSTR>(ur, nb, a_qs, a_d, u);
+        }
+        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+    }
+}
+
+template<int NT>
+inline void q8_0_down_chunk(const uint8_t* w, size_t row_bytes, int nb, const void* const* act,
+                            float* const* out, int r0, int r1) {
+    constexpr int DSTR = (NT >= 5 ? 8 : (NT == 4 ? 4 : NT));
+    alignas(32) __m256i a_qs[kQ8MaxNb * NT];
+    alignas(32) float a_d[kQ8MaxNb * DSTR];
+    q8_0_pack_act<NT, DSTR>(nb, act, a_qs, a_d);
+    int r = r0;
+    if constexpr (NT <= 4) {
+        float s0[NT], s1[NT];
+        for (; r + 1 < r1; r += 2) {
+            const uint8_t* wr0 = w + (size_t)r * row_bytes;
+            q8_0_row2_packed<NT, DSTR>(wr0, wr0 + row_bytes, nb, a_qs, a_d, s0, s1);
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = s0[t];
+                out[t][r + 1] = s1[t];
+            }
+        }
+    }
+    float s[NT];
+    for (; r < r1; ++r) {
+        q8_0_row1_packed<NT, DSTR>(w + (size_t)r * row_bytes, nb, a_qs, a_d, s);
+        for (int t = 0; t < NT; ++t) out[t][r] = s[t];
+    }
+}
+
+template<int NT>
+inline void q8_0_dot_direct(const uint8_t* xr, int nb, const void* const* act, float* res) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = xr + (size_t)i * 34;
+        if ((i & 1) == 0 && i + 8 < nb) _mm_prefetch((const char*)(xb + 8 * 34), _MM_HINT_T0);
+        const __m256i w = ld256(xb + 2);
+        const __m256i aw = _mm256_sign_epi8(w, w);
+        const float dw = h2f(ld16(xb));
+        for (int t = 0; t < NT; ++t) {
+            const uint8_t* yb = (const uint8_t*)act[t] + (size_t)i * 34;
+            const __m256i sy = _mm256_sign_epi8(ld256(yb + 2), w);
+            acc[t] = acc_step(acc[t], dw * h2f(ld16(yb)), _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sy), ones));
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = tree8(acc[t]);
+}
+
+}  // namespace
+
+void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, float* res) {
+    const uint8_t* xr = (const uint8_t*)x;
+    for (int t0 = 0; t0 < nt; t0 += kQ8MaxT) {
+        const int n = (nt - t0) < kQ8MaxT ? (nt - t0) : kQ8MaxT;
+        switch (n) {
+            case 1: q8_0_dot_direct<1>(xr, nb, act + t0, res + t0); break;
+            case 2: q8_0_dot_direct<2>(xr, nb, act + t0, res + t0); break;
+            case 3: q8_0_dot_direct<3>(xr, nb, act + t0, res + t0); break;
+            case 4: q8_0_dot_direct<4>(xr, nb, act + t0, res + t0); break;
+            case 5: q8_0_dot_direct<5>(xr, nb, act + t0, res + t0); break;
+            case 6: q8_0_dot_direct<6>(xr, nb, act + t0, res + t0); break;
+            case 7: q8_0_dot_direct<7>(xr, nb, act + t0, res + t0); break;
+            default: q8_0_dot_direct<8>(xr, nb, act + t0, res + t0); break;
+        }
+    }
+}
+
+void q8_0_gu_rows_avx2(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                       float* const* ff, int r0, int r1) {
+    const int nb = n / QK8_0;
+    if (nb > kQ8MaxNb) {
+        for (int t0 = 0; t0 < nt; t0 += kQ8MaxT) {
+            const int m = (nt - t0) < kQ8MaxT ? (nt - t0) : kQ8MaxT;
+            float g[kQ8MaxT], u[kQ8MaxT];
+            for (int r = r0; r < r1; ++r) {
+                q8_0_dot_nt((const block_q8_0*)(blob + (size_t)r * gu_row), nb, act + t0, m, g);
+                q8_0_dot_nt((const block_q8_0*)(blob + up_off + (size_t)r * gu_row), nb, act + t0, m, u);
+                for (int t = 0; t < m; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+            }
+        }
+        return;
+    }
+    for (int t0 = 0; t0 < nt; t0 += kQ8MaxT) {
+        const int m = (nt - t0) < kQ8MaxT ? (nt - t0) : kQ8MaxT;
+        switch (m) {
+            case 1: q8_0_gu_chunk<1>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 2: q8_0_gu_chunk<2>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 3: q8_0_gu_chunk<3>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 4: q8_0_gu_chunk<4>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 5: q8_0_gu_chunk<5>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 6: q8_0_gu_chunk<6>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 7: q8_0_gu_chunk<7>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            default: q8_0_gu_chunk<8>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+        }
+    }
+}
+
+void q8_0_rows_avx2(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                    int r0, int r1) {
+    const int nb = n / QK8_0;
+    if (nb > kQ8MaxNb) {
+        for (int t0 = 0; t0 < nt; t0 += kQ8MaxT) {
+            const int m = (nt - t0) < kQ8MaxT ? (nt - t0) : kQ8MaxT;
+            float s[kQ8MaxT];
+            for (int r = r0; r < r1; ++r) {
+                q8_0_dot_nt((const block_q8_0*)(w + (size_t)r * row_bytes), nb, act + t0, m, s);
+                for (int t = 0; t < m; ++t) out[t0 + t][r] = s[t];
+            }
+        }
+        return;
+    }
+    for (int t0 = 0; t0 < nt; t0 += kQ8MaxT) {
+        const int m = (nt - t0) < kQ8MaxT ? (nt - t0) : kQ8MaxT;
+        switch (m) {
+            case 1: q8_0_down_chunk<1>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 2: q8_0_down_chunk<2>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 3: q8_0_down_chunk<3>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 4: q8_0_down_chunk<4>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 5: q8_0_down_chunk<5>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 6: q8_0_down_chunk<6>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 7: q8_0_down_chunk<7>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            default: q8_0_down_chunk<8>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+        }
     }
 }
 

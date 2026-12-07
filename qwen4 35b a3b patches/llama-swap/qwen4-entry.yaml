@@ -22,3 +22,16 @@
       - "qwen4-q6kxl"
       - "qwen4-35b-q6"
     ttl: 0
+  qwen4-q8:
+    name: "Qwen4 Q8: Qwen4-35B-A3B Q8_0 + DFlash2 (Unsloth, P100 sm_60)"
+    description: "Unsloth Qwen4-35B-A3B Q8_0 (40x Q8_0/Q8_0 experts) on Strata 0.2.25 q4_lite with RadixArk Qwen4 DFlash2 drafter (Q4_0 + GP100 HFMA2 GEMM + Q4_0 draft head), bit-exact multi-token AVX2 Q8_0 CPU kernels, Pascal sm_60 XMAD Q8_0 gate/up & down GPU kernels, coalesced FP16 Q8_0 prefill dequant, 3,498 VRAM expert slots (--vram-reserve-mib 192), 16K prefill chunks, int8 K/V streaming, Q8_0 engram (PLE) locked in RAM, and CPU vision. 256K context, ~104 tok/s greedy avg decode (~80–122 tok/s), ~1,073–1,180 tok/s long prefill, reads pictures. Uses ~71 GB of RAM (~89 GB with BF16 engram)."
+    cmd: /path/to/strata-launch-qwen4 /path/to/qwen4-35b-q8_0.json ${PORT}
+    env:
+      - "STRATA_ALLOWED_HOSTS=localhost,127.0.0.1"
+      - "STRATA_LAUNCH_MIN_AVAIL_GB=74"
+    aliases:
+      - "q8"
+      - "qwen4-q8_0"
+      - "qwen4-35b-q8"
+      - "qwen4-35b-a3b-q8"
+    ttl: 0

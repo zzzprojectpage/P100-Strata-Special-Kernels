@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Portable launcher for Strata 0.2.25 Qwen4-35B-A3B (UD-Q4_K_XL or UD-Q6_K_XL) under llama-swap or standalone.
+# Portable launcher for Strata 0.2.25 Qwen4-35B-A3B (UD-Q4_K_XL, UD-Q6_K_XL, or Q8_0) under llama-swap or standalone.
 # Usage: strata-launch-qwen4 <config.json> <port>
 # Optional env overrides:
 #   STRATA_QWEN4_DIR          (default: directory containing config's "cwd" or ~/Strata-qwen4)
 #   STRATA_DROP_CACHE         (default: ~/.local/bin/strata-drop-cache if executable)
 #   STRATA_GPU_INDEX          (default: 0; accepts index or PCI bus id e.g. 00000000:03:00.0)
-#   STRATA_LAUNCH_MIN_AVAIL_GB / STRATA_MIN_AVAIL_GB (default: 58 for Q4+Q8_0 engram; use 66 for Q6+Q8_0 engram)
+#   STRATA_LAUNCH_MIN_AVAIL_GB / STRATA_MIN_AVAIL_GB (default: 58 for Q4+Q8_0 engram; 66 for Q6+Q8_0 engram; 74 for Q8+Q8_0 engram)
 set -euo pipefail
 
 CFG="$1"

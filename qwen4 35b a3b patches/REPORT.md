@@ -103,3 +103,30 @@ All runs use `--max-context 262144 --kv int8 --kv-resident 20480`, `Q8_0` engram
   - `qwen4` (`UD-Q4_K_XL` + DFlash2 + `Q8_0` engram in RAM): **`147.8 tok/s`** (`175/201` drafts accepted = `87.1%`)
   - `qwen4-q6` (`UD-Q6_K_XL` + DFlash2 + `Q8_0` engram in RAM): **`123.6–140.7 tok/s`** (`166/212` and `107/121` drafts accepted), valid OpenAI XML `tool_calls` (`get_weather`), accurate factual + greedy code replies.
   - 39,129-token needle test (exceeds 20,480 resident KV window, exercises 256K RAM KV streaming): **`1,075.5 tok/s` prefill**, **`94.4 tok/s` decode**, exact passkey retrieved (`PASS`).
+
+---
+
+## 6. 2026-12-07 Update: Full Lossless `Q8_0` Optimization + `IQ2`/`IQ3` `sm_60` Support (`04-qwen4-q8-iq-sm60-avx2.patch`)
+
+### 6.1 Kernel & Config Additions
+14. **Bit-exact AVX2 multi-token `Q8_0` CPU kernels (`kq_dots_avx2.{hpp,cpp}`, `kq_avx2.cpp`, `native_expert.cpp`, `STRATA_KQ256=1`)**:
+    - Wired `Q8_0` gate+up (`f.gu_type == 8`, previously missing) into `STRATA_KQ256` and enabled `nt >= 1` for both gate+up and down.
+    - Replaced the `t0 += 4` double-read loop with single-pass templated `NT=1..8` kernels using L1D-aligned interleaved activation packing, 2-row activation reuse (`NT <= 4`), software prefetching, and Haswell vectorized scale multiply + memory-operand `vbroadcastss`.
+    - **`kq_cpu_bench` (`q8_0/q8_0`, 13 threads, `512 MB` blobs):** `nt=1`: **`56.6 GB/s`** (1T `8.4 → 11.2 GB/s`, +33%), `nt=2`: **`55.3 GB/s`** (1T `5.2 → 8.4 GB/s`, +62%), `nt=4`: **`49.4 GB/s`** (1T `3.2 → 6.0 GB/s`, +88%, 13T +52%), `nt=8`: **`18.7 → 38.7 GB/s` (+107%)**.
+15. **Pascal `sm_60` XMAD `Q8_0` fused gate+up GPU kernel (`kq_expert_sm60.cuh`)**:
+    - Added `eval_q8_0_row` and `gu_kernel_xmad<8, FUSED, 4>` with XOR-swizzled `s16x2` shared memory (`REG:79, STACK:0`).
+    - **Result:** **28% faster per GPU hit** vs stock CUDA (`0.179` vs `0.230 ms/hit`) and **37% faster GPU resident expert time** than `UD-Q6_K_XL` (`6.89 ms` vs `9.06 ms/window`).
+16. **Coalesced FP16 `Q8_0` prefill dequant (`iq_kernels.cu`, `dq_q8_0`)**:
+    - 4 consecutive threads per 32-weight block with vectorized `__half2` stores (`0 / 4,915,200` dequant bit diffs vs `ggml to_float`, `0 ulp`).
+17. **Pascal `sm_60` XMAD `IQ2`/`IQ3` expert kernels (`kq_expert_sm60.cuh`, `iq_kernels.cu`, `q36_types.py`, `qwen4_intake.py`)**:
+    - Added `gu_iq_kernel_xmad` and `down_iq_kernel_xmad` for `IQ2_XXS` (`16`), `IQ2_XS` (`17`), `IQ3_XXS` (`18`), `IQ3_S` (`21`), and `IQ2_S` (`22`) + LDS down support.
+18. **VRAM budget tuning (`--vram-reserve-mib 192`)**:
+    - Raises `Q8_0` resident VRAM expert cache to `3,498 / 10,240` slots (`34.2%`) while preserving `223 MiB` free VRAM and zero CUDA graph evictions past 60K+ context (`--vram-reserve-mib 32` gave `3,549` slots and `104.4 tok/s` greedy avg, but evicted 1 graph at `77,670` tokens).
+
+### 6.2 `Q8_0` Parity & 6-Case 256K Benchmark Results (BF16 Engram in RAM)
+- **Unit parity:** `kq_dots_avx2_test`: **0 / 11,825** mismatches; `native_expert_parity --synthetic q8_0/q8_0`: **0 failures** (`0 / 7,680` float diffs vs v1, `0 / 4,915,200` dequant bit diffs, `cpu-gpu 9.91e-08`); `native_dense_parity` & `native_dense_types_parity`: **0 failures**.
+- **Deterministic Greedy (`temperature=0`) 6-Case 256K Suite:**
+  - `UD-Q6_K_XL` (baseline): **77.8 floor / 120.3 med / 109.5 avg / 130.4 max** (`1,078.4` 10K pp / `1,180.9` 18K pp)
+  - `Q8_0` Stock (no new Q8 kernels): **76.2 floor / 109.2 med / 101.0 avg / 115.6 max** (`1,069.4` / `1,178.7` pp)
+  - **`Q8_0` Optimized (`vr32`)**: **79.7 floor / 113.2 med / 104.4 avg / 121.8 max** (`1,072.9` / `1,179.6` pp, **+2.4% floor** and **-4.6% avg** vs `UD-Q6_K_XL`)
+- **Live serving (`qwen4-q8`, `--vram-reserve-mib 192`):** `102.7–116.1 tok/s` greedy code decode, valid OpenAI `tool_calls` (`get_weather`), **61,961-token** (`1,184.6 tok/s` pp) and **77,670-token** (`1,179.6 tok/s` pp) needle tests passed (`PASS`).
