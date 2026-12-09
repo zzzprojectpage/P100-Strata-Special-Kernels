@@ -1,3 +1,13 @@
+# Incremental patch 06-qwen4-peft-lora.patch (8 files: opt-in runtime Hugging Face PEFT LoRA support for QSA q/k/v/o projections via --lora / --lora-scale)
+A	engine/include/strata/kernels/peft_lora.hpp
+A	engine/src/kernels/cuda/peft_lora.cu
+M	engine/cmake/strata_gpu_engine.cmake
+M	engine/src/core/layer.cpp
+M	engine/src/core/verify.cpp
+M	engine/src/prefill/prefill.cpp
+M	engine/src/program/generate.cpp
+M	terminal/strata_control/user_args.py
+
 # Files modified/added by 02-p100-sm60-q4lite-kernels.patch (32 files: all P100 sm_60 kernels + Qwen4 DFlash2 + GP100 HFMA2 + AVX2 Q6_K/Q8_0 + sm_60 Q8_0/IQ2/IQ3 + Q8_0 in-place + sm_60 HFMA2 FlashDecoding int8 attn)
 M	engine/include/strata/core/dflash2.hpp
 M	engine/include/strata/kernels/dflash2.hpp

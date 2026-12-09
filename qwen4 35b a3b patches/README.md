@@ -269,7 +269,8 @@ Copy `run/qwen4-35b-q4kxl.json` and/or `run/qwen4-35b-q6kxl.json` and replace `/
 | `patches/03-qwen4-dflash2-hfma2-avx2-q6k.patch` | Incremental 15-file patch adding Qwen4 DFlash2 + GP100 `HFMA2` + `Q4_0` head + AVX2 `Q6_K` + `Q6_K NCM=4` on top of the earlier 14-file P100 patch |
 | `patches/04-qwen4-q8-iq-sm60-avx2.patch` | Incremental 8-file patch on top of `03` adding bit-exact multi-token AVX2 `Q8_0` CPU kernels, `sm_60` XMAD `Q8_0` gate/up GPU kernel, coalesced `__half2` `dq_q8_0` prefill dequant, and `sm_60` `IQ2`/`IQ3` kernels |
 | `patches/05-qwen4-q8-mtp1207-sm60-hfma2-flashattn.patch` | Incremental 11-file patch on top of `04` adding zero-VRAM `Q8_0` in-place packing + `LDG.128` GEMV (`STRATA_Q8_INPLACE=1`), `STRATA_GR_Q8_SM60=12` packed `HFMA2` HC, pipelined `LDG.128` `Q8_0` GPU experts, and **GP100 `HFMA2` FlashDecoding Split-K `int8` decode attention (`qsa_attn_sm60.cuh`, `STRATA_ATTN_SM60_HFMA2=1`)** |
-| `src/qsa_attn_sm60.cuh`, `src/q8_sm60.cuh`, `src/dflash2.cu`, `src/kq_dots_avx2.{hpp,cpp}`, `src/kq_avx2.cpp`, `src/kq_dense_sm60.cuh`, `src/kq_expert_sm60.cuh` | Standalone readable copies of the custom Pascal `sm_60` CUDA and Haswell AVX2 kernel sources |
+| `patches/06-qwen4-peft-lora.patch` | Incremental 8-file patch adding **opt-in runtime Hugging Face PEFT LoRA** support (`--lora PATH`, `--lora-scale S`) for Qwen4 QSA `q_proj`/`k_proj`/`v_proj`/`o_proj` projections (zero overhead & bit-identical when omitted) |
+| `src/peft_lora.{hpp,cu}`, `src/qsa_attn_sm60.cuh`, `src/q8_sm60.cuh`, `src/dflash2.cu`, `src/kq_dots_avx2.{hpp,cpp}`, `src/kq_avx2.cpp`, `src/kq_dense_sm60.cuh`, `src/kq_expert_sm60.cuh` | Standalone readable copies of the custom Pascal `sm_60` CUDA and Haswell AVX2 kernel sources |
 | `profiles/expert-profile-qwen4-40x256.bin` | Pre-trained 40×256 Qwen4 expert routing profile (82 KB) |
 | `run/qwen4-35b-q4kxl.json`, `run/qwen4-35b-q6kxl.json`, `run/qwen4-35b-q8_0.json` | Tuned 256K-context config templates (`--vram-reserve-mib 448` + DFlash2 for Q4/Q6; Dec 7 Unsloth MTP `rt-iq4nl`, `STRATA_ATTN_SM60_HFMA2=1`, `STRATA_SELECT_LONG_AT=0`, `STRATA_Q8_INPLACE=1`, `STRATA_GR_Q8_SM60=12`, `--vram-reserve-mib 256` for Q8_0) |
 | `bin/strata-launch-qwen4`, `bin/strata-drop-cache` | Portable `llama-swap` launcher (waits for VRAM/RAM release) and rootless page-cache dropper |
@@ -278,6 +279,20 @@ Copy `run/qwen4-35b-q4kxl.json` and/or `run/qwen4-35b-q6kxl.json` and replace `/
 | `tools/bench_qwen4.py`, `tools/collect_profile.py` | Portable 6-case 256K benchmark harness (supports DFlash2 overrides) & expert-profile collector |
 | `BASE-COMMIT.txt`, `CHANGED-FILES.txt`, `build-flags.txt` | Exact upstream base commit, file inventory, and CMake/Ninja build flags |
 | `REPORT.md` | Full kernel design, Q6-vs-Q4 progression tables, unit parity results, and live serving verification |
+
+---
+
+## Optional: Runtime PEFT LoRA (`--lora` / `--lora-scale`)
+
+Patch `06-qwen4-peft-lora.patch` adds zero-overhead, opt-in runtime loading for Hugging Face PEFT LoRA adapters targeting Qwen4's full-attention (QSA) projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`), such as **[harness-hub/Qwen4-35B-A3B-omp-adapted-xhigh-preview](https://huggingface.co/harness-hub/Qwen4-35B-A3B-omp-adapted-xhigh-preview)** (`r=32`, `alpha=64`, 10 QSA layers, 40 LoRA pairs):
+
+- **Design:** Self-contained `peft_lora.hpp` / `peft_lora.cu` (~50 hook lines across existing files). Loads `adapter_config.json` + `adapter_model.safetensors` (`F32`/`BF16`/`F16`), prescales into coalesced FP16 weights (**13.1 MiB VRAM** for `r=32` × 10 QSA layers), uses multi-token register-batched CUDA kernels for decode/verify (`M=1..8`, CUDA-Graph & side-stream safe via per-target scratch slices) and `cublasGemmEx(CUBLAS_COMPUTE_32F)` for prefill, and folds the adapter digest into the session/cache key.
+- **Zero-overhead when omitted:** Without `--lora`, no VRAM is allocated and no LoRA kernel is launched.
+- **Usage:** Download `adapter_config.json` and `adapter_model.safetensors` into a directory and pass `--lora /path/to/lora_dir` (and optional `--lora-scale 1.0`) in your Strata args.
+- **Tesla P100 Verification (`UD-Q4_K_XL` + Dec 7 MTP):**
+  - `--lora-scale 0.0` vs stock (no `--lora`): **128/128 greedy tokens bit-identical**, zero `GEMM_EX` or CUDA Graph errors.
+  - Decode speed with `--lora-scale 1.0`: **97.5–98.3 tok/s** (virtually identical to stock).
+  - Controlled cold-start Oh My Pi (`omp`) agent A/B benchmark (`harness-hub/Qwen4-35B-A3B-omp-adapted-xhigh-preview`, both arms performing 3–4 visual screenshot checks): **-62.9% output tokens** (`88.4K → 32.8K`) and **-55.4% wall time** (`24.0 min → 10.7 min`), plus stress-tested across a 70-turn / 5.75M KV cache / 16-image multimodal session with zero errors.
 
 ---
 
