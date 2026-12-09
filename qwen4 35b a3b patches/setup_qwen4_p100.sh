@@ -185,6 +185,7 @@ FULL_PATCH="$SCRIPT_DIR/patches/strata-0.2.25-qwen4-p100-full.patch"
 INCR_PATCH3="$SCRIPT_DIR/patches/03-qwen4-dflash2-hfma2-avx2-q6k.patch"
 INCR_PATCH4="$SCRIPT_DIR/patches/04-qwen4-q8-iq-sm60-avx2.patch"
 INCR_PATCH5="$SCRIPT_DIR/patches/05-qwen4-q8-mtp1207-sm60-hfma2-flashattn.patch"
+INCR_PATCH6="$SCRIPT_DIR/patches/06-qwen4-peft-lora.patch"
 if [[ ! -f "$FULL_PATCH" ]]; then
   echo "ERROR: Patch not found at $FULL_PATCH" >&2
   exit 1
@@ -214,6 +215,10 @@ else
   git checkout -B qwen4-p100
   git apply --whitespace=nowarn "$FULL_PATCH"
   echo "      Applied strata-0.2.25-qwen4-p100-full.patch cleanly."
+fi
+if [[ -f "$INCR_PATCH6" ]] && [[ ! -f "engine/include/strata/kernels/peft_lora.hpp" ]]; then
+  git apply --whitespace=nowarn "$INCR_PATCH6"
+  echo "      Applied 06-qwen4-peft-lora.patch (opt-in --lora / --lora-scale PEFT LoRA support)."
 fi
 
 # ---------------------------------------------------------------------------
