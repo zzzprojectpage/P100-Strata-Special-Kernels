@@ -119,3 +119,13 @@ M	terminal/tools/test_make_profile.py
 M	terminal/tools/test_make_profile_mix.py
 A	terminal/tools/test_qwen4_mtp_rt.py
 A	terminal/tools/test_qwen4_split_gguf.py
+M	engine/CMakeLists.txt
+M	engine/cmake/backends/quant.cmake
+M	engine/cmake/strata_gpu_engine.cmake
+M	engine/include/strata/kernels/cpu/pool.hpp
+M	engine/src/kernels/cpu/pool.cpp
+M	engine/src/kernels/cuda/kv_stream.cu
+M	engine/src/kernels/cuda/vhead_bitplane.cu
+M	engine/src/prefill/gdn_chunk.cu
+M	engine/src/prefill/kernels.cu
+M	engine/src/quant/x86/x86_dots.inc
