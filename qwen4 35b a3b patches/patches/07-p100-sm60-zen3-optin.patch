@@ -1,0 +1,1948 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 267ab24..f06c236 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -147,6 +147,10 @@ option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_
+ if(STRATA_Q6K_EXPERTS)
+   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
+ endif()
++# Opt-in target-specific optimizations (default OFF: upstream default builds stay bit-identical).
++option(STRATA_CPU_OPT_ZNVER3 "Opt-in AMD Zen 3 (Ryzen 5000) tuning for AVX2 CPU kernels (znver3 scheduling, BMI2, FMA)" OFF)
++option(STRATA_SM60_OPT_BOUNDS "Opt-in Pascal sm_60 launch_bounds adjustments to reduce register spills" OFF)
++option(STRATA_SM60_L1_GLOBAL "Opt-in Pascal sm_60 global L1 caching (-Xptxas -dlcm=ca) on GDN/prefill kernels" OFF)
+ if(STRATA_ENABLE_CUDA AND STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+   message(FATAL_ERROR "STRATA_ENABLE_CUDA and STRATA_ENABLE_HIP are separate backends; enable only one")
+ endif()
+diff --git a/engine/cmake/backends/cpu.cmake b/engine/cmake/backends/cpu.cmake
+index b450161..cad915c 100644
+--- a/engine/cmake/backends/cpu.cmake
++++ b/engine/cmake/backends/cpu.cmake
+@@ -265,13 +265,31 @@ endif()
+ # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
+ # and the engine picks the kernels at run time (cpu_avx512_ok).
+ if(MSVC)
+-  set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
++  if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
++    set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS
++                                "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mf16c;/clang:-mfma")
++  else()
++    set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
++  endif()
+   set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
++  if(STRATA_CPU_OPT_ZNVER3)
++    if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
++      set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
++                   PROPERTY COMPILE_OPTIONS "/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c")
++    else()
++      set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
++                   PROPERTY COMPILE_OPTIONS "/favor:AMD64")
++    endif()
++  endif()
+ else()
+   # GCC/Clang spell it differently, and `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
+   set_source_files_properties(src/kernels/cpu/expert.cpp
+                               PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
+   set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
++  if(STRATA_CPU_OPT_ZNVER3)
++    set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
++                 PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
++  endif()
+ endif()
+ # AVX-VNNI (Alder Lake, Sapphire Rapids and later): the AVX-2 expert kernels' vpdpwssd / vpdpbusd copies (q2_avx2.cpp,
+ # iq_avx2.cpp; *_rows.inl), taken at run time where cpu_avxvnni_ok().  GCC and Clang compile only those functions with
+@@ -322,14 +340,32 @@ macro(strata_cpu_native_experts)
+   endif()
+   target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
+   if(MSVC)
+-    set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
+-                                PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
++    if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
++      set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
++                                  src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/tq_avx512.cpp
++                                  PROPERTIES COMPILE_OPTIONS
++                                  "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mavx512vpopcntdq;/clang:-mbmi2;/clang:-mf16c;/clang:-mfma")
++    else()
++      set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
++                                  PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
++      set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
++      set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
++    endif()
+     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+-    set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+-    set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
++    if(STRATA_CPU_OPT_ZNVER3)
++      if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
++        set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp
++                            src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp APPEND
++                     PROPERTY COMPILE_OPTIONS "/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c")
++      else()
++        set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp
++                            src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp APPEND
++                     PROPERTY COMPILE_OPTIONS "/favor:AMD64")
++      endif()
++    endif()
+     # the router lookahead's AVX1 dot (older CPUs; called behind cpu_avx1_ok): no FMA, no 256-bit integer ops
+     set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+     # the older CPUs' Q2_0 rows and activation quantizer (q2_avx1.cpp, issue #1699): 128-bit integer lanes,
+@@ -347,6 +383,11 @@ macro(strata_cpu_native_experts)
+                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
+     # the trellis kernels: AVX2 + FMA, and AVX-512 F/BW/VL/VBMI/VNNI (exactly what cpu_avx512_ok() checks)
+     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
++    if(STRATA_CPU_OPT_ZNVER3)
++      set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp
++                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp APPEND
++                   PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
++    endif()
+     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
+     set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
+diff --git a/engine/cmake/backends/quant.cmake b/engine/cmake/backends/quant.cmake
+index 8a60600..c622c14 100644
+--- a/engine/cmake/backends/quant.cmake
++++ b/engine/cmake/backends/quant.cmake
+@@ -34,6 +34,14 @@ macro(strata_quant_layer)
+     target_compile_definitions(strata_quant PRIVATE STRATA_SK_X86_TIERS=1)
+     if(MSVC)
+       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
++      if(STRATA_CPU_OPT_ZNVER3)
++        if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
++          set_property(SOURCE ${_sq}/src/quant/x86/sk_codecs_avx2.cpp APPEND
++                       PROPERTY COMPILE_OPTIONS "/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c;/clang:-ffp-contract=off")
++        else()
++          set_property(SOURCE ${_sq}/src/quant/x86/sk_codecs_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "/favor:AMD64")
++        endif()
++      endif()
+       if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+         set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-ffp-contract=off")
+       else()
+@@ -42,6 +50,9 @@ macro(strata_quant_layer)
+     else()
+       set_source_files_properties(${_sq}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
+       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
++      if(STRATA_CPU_OPT_ZNVER3)
++        set_property(SOURCE ${_sq}/src/quant/x86/sk_codecs_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
++      endif()
+       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES
+                                   COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+     endif()
+@@ -50,6 +61,16 @@ macro(strata_quant_layer)
+       # differ from GCC's in the Q5_K and IQ1_S dots, see below.  Under clang-cl (MSVC frontend + Clang compiler), /arch:AVX512 enables Skylake-X only,
+       # so pass /clang:-mavx512vnni explicitly so dot_avx512.cpp emits VPDPBUSD.
+       set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
++      if(STRATA_CPU_OPT_ZNVER3)
++        if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
++          set_property(SOURCE ${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp APPEND
++                       PROPERTY COMPILE_OPTIONS "/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c;/clang:-ffp-contract=fast")
++        else()
++          set_property(SOURCE ${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp APPEND
++                       PROPERTY COMPILE_OPTIONS "/favor:AMD64")
++          set_property(SOURCE ${_sq}/src/quant/x86/dot_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_MSVC_BMI2=1)
++        endif()
++      endif()
+       set_source_files_properties(${_sq}/src/quant/x86/dot_avx.cpp ${_sq}/src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+       if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+         set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni")
+@@ -68,6 +89,10 @@ macro(strata_quant_layer)
+       # Q5_K and IQ1_S dots differ from GCC's by 1-512 ulp (the golden file's msvc lines).
+       set(STRATA_QUANT_AVX2_EXTRA "" CACHE STRING "extra compile options for the AVX2 tier files (experiments), semicolon separated")
+       set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast;${STRATA_QUANT_AVX2_EXTRA}")
++      if(STRATA_CPU_OPT_ZNVER3)
++        set_property(SOURCE ${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp APPEND
++                     PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
++      endif()
+       # AVX2, FMA and F16C explicitly off: a -march=native build host must not leak wider code into the AVX-only tier
+       set_source_files_properties(${_sq}/src/quant/x86/dot_avx.cpp ${_sq}/src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=fast")
+       # the 512-bit kernels of the Avx2 contract: F/DQ/BW/VL + VNNI (what Isa::Avx512 means), called only behind caps()
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index f46870e..5e2069b 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -272,6 +272,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+       src/kernels/cuda/native_qsa_indexer.cu
+       src/kernels/cuda/native_qsa_score.cu
+       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
++    if(STRATA_EXPERIMENTAL_SM60 AND STRATA_SM60_OPT_BOUNDS)
++      target_compile_definitions(strata_kernels PRIVATE STRATA_SM60_OPT_BOUNDS=1)
++    endif()
++    if(STRATA_EXPERIMENTAL_SM60 AND STRATA_SM60_L1_GLOBAL AND NOT STRATA_HIP_GFX906)
++      set_property(SOURCE src/kernels/cuda/fused_gdn.cu APPEND PROPERTY COMPILE_OPTIONS "-Xptxas=-dlcm=ca")
++    endif()
+   elseif(STRATA_ENABLE_HIP)
+     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
+     # FMA changes tie results. The embedding gather also relies on separately rounded operations.
+@@ -492,6 +498,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     # v100/gdn-chunk: the chunked Volta GDN prompt recurrence.  The dispatch (src/prefill/kernels.cu) is
+     # Volta-only (cc 7.0) and gated on STRATA_EXPERIMENTAL_SM60; the path itself stays opt-in (STRATA_GDN_CHUNK).
+     target_sources(strata_prefill PRIVATE src/prefill/gdn_chunk.cu)
++    if(STRATA_EXPERIMENTAL_SM60 AND STRATA_SM60_OPT_BOUNDS)
++      target_compile_definitions(strata_prefill PRIVATE STRATA_SM60_OPT_BOUNDS=1)
++    endif()
++    if(STRATA_EXPERIMENTAL_SM60 AND STRATA_SM60_L1_GLOBAL AND NOT STRATA_HIP_GFX906)
++      set_property(SOURCE src/prefill/kernels.cu APPEND PROPERTY COMPILE_OPTIONS "-Xptxas=-dlcm=ca")
++    endif()
+   endif()
+   if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
+     target_compile_definitions(strata_prefill PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)
+diff --git a/engine/include/strata/kernels/cpu/pool.hpp b/engine/include/strata/kernels/cpu/pool.hpp
+index aa4b49d..9d3114a 100644
+--- a/engine/include/strata/kernels/cpu/pool.hpp
++++ b/engine/include/strata/kernels/cpu/pool.hpp
+@@ -469,6 +469,23 @@ private:
+     bool numa_phase() const { return numa_n_ > 0 && (mode_ == 5 || mode_ == 6); }
+     /// The claim of `claim()` on slice `slice`'s head: `base + i`, or -1.
+     int claim_slice(uint32_t epoch, int slice);
++    // Opt-in dual-CCD local work queues with work-stealing (STRATA_POOL_CCD_LOCAL=1, default OFF).
++    // Splits tasks across 2 cacheline-isolated heads/done counters (for mode 7, partitioned by expert with all
++    // gate/up tasks strictly before down tasks inside each CCD queue so stealing is 100% deadlock-free).
++    struct alignas(64) CcdSync {
++        alignas(64) std::atomic<uint64_t> head{0};
++        alignas(64) std::atomic<uint32_t> done{0};
++        int base = 0;
++        int count = 0;
++    };
++    CcdSync ccd_[2];
++    bool ccd_on_ = false;
++    bool ccd_batch_ = false;
++    bool ccd_mapped_ = false;
++    std::vector<uint16_t> ccd_map_;
++    std::vector<int> wccd_;
++    int hccd_ = 0;
++    int claim_ccd(uint32_t epoch, int q);
+     std::atomic<uint32_t>& parked_of(int id) { return numa_n_ > 0 ? nsync_[(size_t) wslice_[(size_t) id]].parked : parked_; }
+     uint32_t parked_count() const;
+     /// Fill the slices' descriptions for a mode-5/6 phase of `nb` experts of `per` rows; returns the total tasks.
+diff --git a/engine/src/core/native_head.cpp b/engine/src/core/native_head.cpp
+index b21a1c8..fd5a001 100644
+--- a/engine/src/core/native_head.cpp
++++ b/engine/src/core/native_head.cpp
+@@ -264,7 +264,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
+         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
+             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
+         if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
+-            !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
++            !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) &&
++            !(type_ == 8 && (std::getenv("STRATA_Q8_SM60") != nullptr || strata::kernels::native_q8_0_inplace_enabled()))) {
+             size_t free_b = 0, total_b = 0;
+             // Require >= 1.5 GiB VRAM headroom so small-VRAM cards keep their expert slots.
+             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (1536ull << 20)) {
+diff --git a/engine/src/kernels/cpu/kq_avx2.cpp b/engine/src/kernels/cpu/kq_avx2.cpp
+index 4247f66..421aa25 100644
+--- a/engine/src/kernels/cpu/kq_avx2.cpp
++++ b/engine/src/kernels/cpu/kq_avx2.cpp
+@@ -92,6 +92,10 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off,
+         kqd::q8_0_gu_rows_avx2(blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+         return;
+     }
++    if (kqd::kq256_zen3_enabled()) {
++        if (type == 12) { kqd::q4k_gu_rows_zen3(blob, gu_row, up_off, n, act, nt, ff, r0, r1); return; }
++        if (type == 14) { kqd::q6k_gu_rows_zen3(blob, gu_row, up_off, n, act, nt, ff, r0, r1); return; }
++    }
+     for (int t0 = 0; t0 < nt; t0 += MAXT) {
+         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
+         float g[MAXT], u[MAXT];
+@@ -110,6 +114,10 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
+         kqd::q8_0_rows_avx2(w, row_bytes, n, act, nt, out, r0, r1);
+         return;
+     }
++    if (kqd::kq256_zen3_enabled()) {
++        if (type == 12) { kqd::q4k_rows_zen3(w, row_bytes, n, act, nt, out, r0, r1); return; }
++        if (type == 14) { kqd::q6k_rows_zen3(w, row_bytes, n, act, nt, out, r0, r1); return; }
++    }
+     for (int t0 = 0; t0 < nt; t0 += MAXT) {
+         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
+         float s[MAXT];
+diff --git a/engine/src/kernels/cpu/kq_dots_avx2.cpp b/engine/src/kernels/cpu/kq_dots_avx2.cpp
+index 15c95c7..0eb9f8b 100644
+--- a/engine/src/kernels/cpu/kq_dots_avx2.cpp
++++ b/engine/src/kernels/cpu/kq_dots_avx2.cpp
+@@ -10,10 +10,19 @@
+ 
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace strata::kernels::cpu::kqd {
+ 
++bool kq256_zen3_enabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_KQ256_ZEN3");
++        return v != nullptr && v[0] == '1';
++    }();
++    return on;
++}
++
+ static_assert(sizeof(block_q4_K) == 144 && sizeof(block_q6_K) == 210 && sizeof(block_q5_1) == 24 && sizeof(block_q8_0) == 34 && sizeof(block_q8_K) == 292 && sizeof(block_q8_1) == 36,
+               "block layouts of the format spec");
+ 
+@@ -45,10 +54,233 @@ inline __m256 acc_step(__m256 acc, float D, __m256i lanes) { return _mm256_fmadd
+ 
+ }  // namespace
+ 
++// ============================================================================================================================================
++// Opt-in Zen 3 (STRATA_KQ256_ZEN3=1) register-aware multi-token templates (NT=1..8):
++//   * Q4_K / Q6_K: unpack 1 weight sub-group at a time and accumulate exact int32 lanes across NT tokens so the hot
++//     madd loop stays inside AVX2's 16 YMM registers without spilling w[8]/scv[8]; FP32 acc_step order is unchanged.
++//   * Q5_1: single weight pass up to NT=8 (eliminates the stock t0 += 4 double weight read for nt=5..8).
++// ============================================================================================================================================
++namespace {
++
++template<int NT>
++inline void q4k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
++    const __m256i lowmask = _mm256_set1_epi8(0x0f);
++    alignas(32) __m256 acc[NT];
++    alignas(32) __m256 accm[NT];
++    for (int t = 0; t < NT; ++t) acc[t] = accm[t] = _mm256_setzero_ps();
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t* xb = xr + (size_t)i * 144;
++        if (i + 3 < nb) {
++            _mm_prefetch((const char*)(xb + 3 * 144), _MM_HINT_T0);
++            _mm_prefetch((const char*)(xb + 3 * 144 + 64), _MM_HINT_T0);
++        }
++        const uint32_t u0 = ld32(xb + 4), u1 = ld32(xb + 8), u2 = ld32(xb + 12);
++        const uint32_t sc_lo = u0 & 0x3f3f3f3fu, m_lo = u1 & 0x3f3f3f3fu;
++        const uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | (((u0 >> 6) & 0x03030303u) << 4);
++        const uint32_t m_hi = ((u2 >> 4) & 0x0f0f0f0fu) | (((u1 >> 6) & 0x03030303u) << 4);
++        const __m256i scd = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)((uint64_t)sc_lo | ((uint64_t)sc_hi << 32))));
++        alignas(32) uint32_t sc32[8];
++        _mm256_store_si256((__m256i*)sc32, _mm256_or_si256(scd, _mm256_slli_epi32(scd, 16)));
++        const __m256i mm = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)((uint64_t)m_lo | ((uint64_t)m_hi << 32))));
++
++        __m256i s[NT];
++        for (int t = 0; t < NT; ++t) s[t] = _mm256_setzero_si256();
++
++        const size_t yoff = (size_t)i * 292;
++        for (int g = 0; g < 4; ++g) {
++            const __m256i q = ld256(xb + 16 + 32 * g);
++            const __m256i w0 = _mm256_and_si256(q, lowmask);
++            const __m256i w1 = _mm256_and_si256(_mm256_srli_epi16(q, 4), lowmask);
++            const __m256i sc0 = _mm256_set1_epi32((int)sc32[2 * g]);
++            const __m256i sc1 = _mm256_set1_epi32((int)sc32[2 * g + 1]);
++            const size_t aoff = yoff + 4 + (size_t)(64 * g);
++            for (int t = 0; t < NT; ++t) {
++                const uint8_t* a = (const uint8_t*)act[t] + aoff;
++                s[t] = _mm256_add_epi32(s[t], madd_group(w0, ld256(a), sc0));
++                s[t] = _mm256_add_epi32(s[t], madd_group(w1, ld256(a + 32), sc1));
++            }
++        }
++        const float dw = h2f(ld16(xb)), dmin = h2f(ld16(xb + 2));
++        for (int t = 0; t < NT; ++t) {
++            const uint8_t* yb = (const uint8_t*)act[t] + yoff;
++            const float da = ldf(yb);
++            acc[t] = acc_step(acc[t], dw * da, s[t]);
++            const __m256i bs = ld256(yb + 260);
++            const __m256i p = _mm256_madd_epi16(_mm256_add_epi16(bs, _mm256_srli_epi32(bs, 16)), mm);
++            const __m256i v = _mm256_add_epi32(p, _mm256_srli_epi64(p, 32));
++            accm[t] = _mm256_fmadd_ps(_mm256_set1_ps(dmin * da), _mm256_cvtepi32_ps(v), accm[t]);
++        }
++    }
++    for (int t = 0; t < NT; ++t) res[t] = tree8(acc[t]) - tree4_even(accm[t]);
++}
++
++template<int NT>
++inline void q6k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
++    const __m256i lowmask = _mm256_set1_epi8(0x0f);
++    const __m256i hmask = _mm256_set1_epi8(0x30);
++    const __m256i pick = _mm256_set_epi8(3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2,
++                                         1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0);
++    alignas(32) __m256 acc[NT];
++    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t* xb = xr + (size_t)i * 210;
++        if (i + 3 < nb) {
++            _mm_prefetch((const char*)(xb + 3 * 210), _MM_HINT_T0);
++            _mm_prefetch((const char*)(xb + 3 * 210 + 128), _MM_HINT_T0);
++        }
++        const uint8_t* ql = xb;
++        const uint8_t* qh = xb + 128;
++        alignas(32) int16_t sc16[16];
++        const __m256i sc16v = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(xb + 192)));
++        _mm256_store_si256((__m256i*)sc16, sc16v);
++
++        __m256i s[NT];
++        for (int t = 0; t < NT; ++t) s[t] = _mm256_setzero_si256();
++
++        const size_t yoff = (size_t)i * 292;
++        for (int h = 0; h < 2; ++h) {
++            const __m256i a = ld256(ql + 64 * h);
++            const __m256i hb = ld256(qh + 32 * h);
++            const size_t base = yoff + 4 + (size_t)(128 * h);
++            {
++                const __m256i w0 = _mm256_or_si256(_mm256_and_si256(a, lowmask), _mm256_and_si256(_mm256_slli_epi16(hb, 4), hmask));
++                int32_t pr0;
++                std::memcpy(&pr0, &sc16[8 * h + 0], 4);
++                const __m256i sc0 = _mm256_shuffle_epi8(_mm256_set1_epi32(pr0), pick);
++                for (int t = 0; t < NT; ++t)
++                    s[t] = _mm256_add_epi32(s[t], madd_group(w0, ld256((const uint8_t*)act[t] + base), sc0));
++            }
++            {
++                const __m256i w2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(a, 4), lowmask), _mm256_and_si256(hb, hmask));
++                int32_t pr2;
++                std::memcpy(&pr2, &sc16[8 * h + 4], 4);
++                const __m256i sc2 = _mm256_shuffle_epi8(_mm256_set1_epi32(pr2), pick);
++                for (int t = 0; t < NT; ++t)
++                    s[t] = _mm256_add_epi32(s[t], madd_group(w2, ld256((const uint8_t*)act[t] + base + 64), sc2));
++            }
++            const __m256i b = ld256(ql + 64 * h + 32);
++            {
++                const __m256i w1 = _mm256_or_si256(_mm256_and_si256(b, lowmask), _mm256_and_si256(_mm256_slli_epi16(hb, 2), hmask));
++                int32_t pr1;
++                std::memcpy(&pr1, &sc16[8 * h + 2], 4);
++                const __m256i sc1 = _mm256_shuffle_epi8(_mm256_set1_epi32(pr1), pick);
++                for (int t = 0; t < NT; ++t)
++                    s[t] = _mm256_add_epi32(s[t], madd_group(w1, ld256((const uint8_t*)act[t] + base + 32), sc1));
++            }
++            {
++                const __m256i w3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(b, 4), lowmask), _mm256_and_si256(_mm256_srli_epi16(hb, 2), hmask));
++                int32_t pr3;
++                std::memcpy(&pr3, &sc16[8 * h + 6], 4);
++                const __m256i sc3 = _mm256_shuffle_epi8(_mm256_set1_epi32(pr3), pick);
++                for (int t = 0; t < NT; ++t)
++                    s[t] = _mm256_add_epi32(s[t], madd_group(w3, ld256((const uint8_t*)act[t] + base + 96), sc3));
++            }
++        }
++        const float dw = h2f(ld16(xb + 208));
++        for (int t = 0; t < NT; ++t) {
++            const uint8_t* yb = (const uint8_t*)act[t] + yoff;
++            const float da = ldf(yb);
++            const __m256i bias = _mm256_madd_epi16(ld256(yb + 260), sc16v);
++            const __m256i lanes = _mm256_sub_epi32(s[t], _mm256_slli_epi32(bias, 5));
++            acc[t] = acc_step(acc[t], dw * da, lanes);
++        }
++    }
++    for (int t = 0; t < NT; ++t) res[t] = tree8(acc[t]);
++}
++
++template<int NT>
++inline void q5_1_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
++    const __m256i lowmask = _mm256_set1_epi8(0x0f);
++    const __m256i bitsel = _mm256_set1_epi64x((long long)0x8040201008040201ull);
++    const __m256i ones = _mm256_set1_epi16(1);
++    const __m256i sel = _mm256_set_epi8(3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);
++    __m256 acc[NT];
++    float summs[NT];
++    for (int t = 0; t < NT; ++t) {
++        acc[t] = _mm256_setzero_ps();
++        summs[t] = 0.f;
++    }
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t* xb = xr + (size_t)i * 24;
++        if ((i & 3) == 0 && i + 8 < nb) _mm_prefetch((const char*)(xb + 8 * 24), _MM_HINT_T0);
++        const __m128i raw = _mm_loadu_si128((const __m128i*)(xb + 8));
++        const __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(raw, 4), raw), lowmask);
++        const __m256i bits = _mm256_shuffle_epi8(_mm256_set1_epi32((int)ld32(xb + 4)), sel);
++        const __m256i fifth = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(bits, bitsel), bitsel), _mm256_set1_epi8(0x10));
++        const __m256i q5 = _mm256_or_si256(nib, fifth);
++        const float dw = h2f(ld16(xb)), mw = h2f(ld16(xb + 2));
++        for (int t = 0; t < NT; ++t) {
++            const uint8_t* yb = (const uint8_t*)act[t] + (size_t)i * 36;
++            const __m256i lanes = _mm256_madd_epi16(_mm256_maddubs_epi16(q5, ld256(yb + 4)), ones);
++            acc[t] = acc_step(acc[t], dw * h2f(ld16(yb)), lanes);
++            summs[t] += mw * h2f(ld16(yb + 2));
++        }
++    }
++    for (int t = 0; t < NT; ++t) res[t] = tree8(acc[t]) + summs[t];
++}
++
++template<int NT>
++inline void q4k_gu_chunk_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const void* const* act,
++                              float* const* ff, int r0, int r1) {
++    float g[NT], u[NT];
++    for (int r = r0; r < r1; ++r) {
++        q4k_dot_zen3_t<NT>(blob + (size_t)r * gu_row, nb, act, g);
++        q4k_dot_zen3_t<NT>(blob + up_off + (size_t)r * gu_row, nb, act, u);
++        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
++    }
++}
++
++template<int NT>
++inline void q4k_rows_chunk_zen3(const uint8_t* w, size_t row_bytes, int nb, const void* const* act,
++                                float* const* out, int r0, int r1) {
++    float s[NT];
++    for (int r = r0; r < r1; ++r) {
++        q4k_dot_zen3_t<NT>(w + (size_t)r * row_bytes, nb, act, s);
++        for (int t = 0; t < NT; ++t) out[t][r] = s[t];
++    }
++}
++
++template<int NT>
++inline void q6k_gu_chunk_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const void* const* act,
++                              float* const* ff, int r0, int r1) {
++    float g[NT], u[NT];
++    for (int r = r0; r < r1; ++r) {
++        q6k_dot_zen3_t<NT>(blob + (size_t)r * gu_row, nb, act, g);
++        q6k_dot_zen3_t<NT>(blob + up_off + (size_t)r * gu_row, nb, act, u);
++        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
++    }
++}
++
++template<int NT>
++inline void q6k_rows_chunk_zen3(const uint8_t* w, size_t row_bytes, int nb, const void* const* act,
++                                float* const* out, int r0, int r1) {
++    float s[NT];
++    for (int r = r0; r < r1; ++r) {
++        q6k_dot_zen3_t<NT>(w + (size_t)r * row_bytes, nb, act, s);
++        for (int t = 0; t < NT; ++t) out[t][r] = s[t];
++    }
++}
++
++}  // namespace
++
+ // ============================================================================================================================================
+ // Q4_K x Q8_K
+ // ============================================================================================================================================
+ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float* res) {
++    if (kq256_zen3_enabled()) {
++        const uint8_t* xr = (const uint8_t*)x;
++        switch (nt) {
++            case 1: q4k_dot_zen3_t<1>(xr, nb, act, res); return;
++            case 2: q4k_dot_zen3_t<2>(xr, nb, act, res); return;
++            case 3: q4k_dot_zen3_t<3>(xr, nb, act, res); return;
++            case 4: q4k_dot_zen3_t<4>(xr, nb, act, res); return;
++            case 5: q4k_dot_zen3_t<5>(xr, nb, act, res); return;
++            case 6: q4k_dot_zen3_t<6>(xr, nb, act, res); return;
++            case 7: q4k_dot_zen3_t<7>(xr, nb, act, res); return;
++            case 8: q4k_dot_zen3_t<8>(xr, nb, act, res); return;
++            default: break;
++        }
++    }
+     const uint8_t* xr = (const uint8_t*)x;
+     const __m256i lowmask = _mm256_set1_epi8(0x0f);
+     __m256 acc[8], accm[8];
+@@ -95,6 +327,20 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
+ // Q6_K x Q8_K : 210-byte blocks (ql[128], qh[64], scales[16] int8, d half), bit-identical to dot_q6_K_q8_K_opt
+ // ============================================================================================================================================
+ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float* res) {
++    if (kq256_zen3_enabled()) {
++        const uint8_t* xr = (const uint8_t*)x;
++        switch (nt) {
++            case 1: q6k_dot_zen3_t<1>(xr, nb, act, res); return;
++            case 2: q6k_dot_zen3_t<2>(xr, nb, act, res); return;
++            case 3: q6k_dot_zen3_t<3>(xr, nb, act, res); return;
++            case 4: q6k_dot_zen3_t<4>(xr, nb, act, res); return;
++            case 5: q6k_dot_zen3_t<5>(xr, nb, act, res); return;
++            case 6: q6k_dot_zen3_t<6>(xr, nb, act, res); return;
++            case 7: q6k_dot_zen3_t<7>(xr, nb, act, res); return;
++            case 8: q6k_dot_zen3_t<8>(xr, nb, act, res); return;
++            default: break;
++        }
++    }
+     const uint8_t* xr = (const uint8_t*)x;
+     const __m256i lowmask = _mm256_set1_epi8(0x0f);
+     const __m256i hmask = _mm256_set1_epi8(0x30);
+@@ -150,6 +396,23 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float*
+ // Q5_1 x Q8_1 : 24-byte weight blocks (d, m, qh[4], qs[16]) against 36-byte activation blocks (d, s, qs[32])
+ // ============================================================================================================================================
+ void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, float* res) {
++    if (kq256_zen3_enabled()) {
++        const uint8_t* xr = (const uint8_t*)x;
++        for (int t0 = 0; t0 < nt; t0 += 8) {
++            const int n = (nt - t0) < 8 ? (nt - t0) : 8;
++            switch (n) {
++                case 1: q5_1_dot_zen3_t<1>(xr, nb, act + t0, res + t0); break;
++                case 2: q5_1_dot_zen3_t<2>(xr, nb, act + t0, res + t0); break;
++                case 3: q5_1_dot_zen3_t<3>(xr, nb, act + t0, res + t0); break;
++                case 4: q5_1_dot_zen3_t<4>(xr, nb, act + t0, res + t0); break;
++                case 5: q5_1_dot_zen3_t<5>(xr, nb, act + t0, res + t0); break;
++                case 6: q5_1_dot_zen3_t<6>(xr, nb, act + t0, res + t0); break;
++                case 7: q5_1_dot_zen3_t<7>(xr, nb, act + t0, res + t0); break;
++                default: q5_1_dot_zen3_t<8>(xr, nb, act + t0, res + t0); break;
++            }
++        }
++        return;
++    }
+     const uint8_t* xr = (const uint8_t*)x;
+     const __m256i lowmask = _mm256_set1_epi8(0x0f);
+     const __m256i bitsel = _mm256_set1_epi64x((long long)0x8040201008040201ull);   // bit (k mod 8) in byte k
+@@ -442,4 +705,76 @@ void q8_0_rows_avx2(const uint8_t* w, size_t row_bytes, int n, const void* const
+     }
+ }
+ 
++void q4k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
++                      float* const* ff, int r0, int r1) {
++    const int nb = n / QK_K;
++    for (int t0 = 0; t0 < nt; t0 += 8) {
++        const int m = (nt - t0) < 8 ? (nt - t0) : 8;
++        switch (m) {
++            case 1: q4k_gu_chunk_zen3<1>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 2: q4k_gu_chunk_zen3<2>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 3: q4k_gu_chunk_zen3<3>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 4: q4k_gu_chunk_zen3<4>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 5: q4k_gu_chunk_zen3<5>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 6: q4k_gu_chunk_zen3<6>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 7: q4k_gu_chunk_zen3<7>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            default: q4k_gu_chunk_zen3<8>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++        }
++    }
++}
++
++void q4k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
++                   int r0, int r1) {
++    const int nb = n / QK_K;
++    for (int t0 = 0; t0 < nt; t0 += 8) {
++        const int m = (nt - t0) < 8 ? (nt - t0) : 8;
++        switch (m) {
++            case 1: q4k_rows_chunk_zen3<1>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 2: q4k_rows_chunk_zen3<2>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 3: q4k_rows_chunk_zen3<3>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 4: q4k_rows_chunk_zen3<4>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 5: q4k_rows_chunk_zen3<5>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 6: q4k_rows_chunk_zen3<6>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 7: q4k_rows_chunk_zen3<7>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            default: q4k_rows_chunk_zen3<8>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++        }
++    }
++}
++
++void q6k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
++                      float* const* ff, int r0, int r1) {
++    const int nb = n / QK_K;
++    for (int t0 = 0; t0 < nt; t0 += 8) {
++        const int m = (nt - t0) < 8 ? (nt - t0) : 8;
++        switch (m) {
++            case 1: q6k_gu_chunk_zen3<1>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 2: q6k_gu_chunk_zen3<2>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 3: q6k_gu_chunk_zen3<3>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 4: q6k_gu_chunk_zen3<4>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 5: q6k_gu_chunk_zen3<5>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 6: q6k_gu_chunk_zen3<6>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            case 7: q6k_gu_chunk_zen3<7>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++            default: q6k_gu_chunk_zen3<8>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
++        }
++    }
++}
++
++void q6k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
++                   int r0, int r1) {
++    const int nb = n / QK_K;
++    for (int t0 = 0; t0 < nt; t0 += 8) {
++        const int m = (nt - t0) < 8 ? (nt - t0) : 8;
++        switch (m) {
++            case 1: q6k_rows_chunk_zen3<1>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 2: q6k_rows_chunk_zen3<2>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 3: q6k_rows_chunk_zen3<3>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 4: q6k_rows_chunk_zen3<4>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 5: q6k_rows_chunk_zen3<5>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 6: q6k_rows_chunk_zen3<6>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            case 7: q6k_rows_chunk_zen3<7>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++            default: q6k_rows_chunk_zen3<8>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
++        }
++    }
++}
++
+ }  // namespace strata::kernels::cpu::kqd
+diff --git a/engine/src/kernels/cpu/kq_dots_avx2.hpp b/engine/src/kernels/cpu/kq_dots_avx2.hpp
+index 5c48ec0..964bc97 100644
+--- a/engine/src/kernels/cpu/kq_dots_avx2.hpp
++++ b/engine/src/kernels/cpu/kq_dots_avx2.hpp
+@@ -33,4 +33,15 @@ void q8_0_gu_rows_avx2(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+ void q8_0_rows_avx2(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                     int r0, int r1);
+ 
++/// Opt-in Zen 3 (STRATA_KQ256_ZEN3=1) low-spill multi-token row kernels for Q4_K / Q6_K (100% bit-identical to Avx2).
++bool kq256_zen3_enabled();
++void q4k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
++                      float* const* ff, int r0, int r1);
++void q4k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
++                   int r0, int r1);
++void q6k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
++                      float* const* ff, int r0, int r1);
++void q6k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
++                   int r0, int r1);
++
+ }  // namespace strata::kernels::cpu::kqd
+diff --git a/engine/src/kernels/cpu/pool.cpp b/engine/src/kernels/cpu/pool.cpp
+index db95842..7a392e3 100644
+--- a/engine/src/kernels/cpu/pool.cpp
++++ b/engine/src/kernels/cpu/pool.cpp
+@@ -1041,6 +1041,39 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
+             std::fprintf(stderr, "strata cpu pool: NUMA split off: %s\n", plan.why.c_str());
+         }
+     }
++    // STRATA_POOL_CCD_LOCAL=1 (opt-in, default OFF): two cacheline-isolated work queues with work-stealing for dual-CCD CPUs (e.g. Ryzen 9 5950X).
++    if (numa_n_ == 0 && n_ >= 4) {
++        const char* cv = std::getenv("STRATA_POOL_CCD_LOCAL");
++        if (cv != nullptr && cv[0] == '1') {
++            ccd_on_ = true;
++            wccd_.assign((size_t) n_, 0);
++            hccd_ = 0;
++            if (pinned_ && (int) topo_.worker_cores.size() >= n_) {
++                std::vector<std::pair<int, int>> order;   // (core_id, thread_id; -1 = host)
++                order.reserve((size_t) n_ + 1);
++                for (int j = 0; j < n_; ++j) order.emplace_back(topo_.worker_cores[(size_t) j], j);
++                if (host_works_ && topo_.host_core >= 0) order.emplace_back(topo_.host_core, -1);
++                std::stable_sort(order.begin(), order.end(),
++                                 [](const auto& a, const auto& b) { return a.first < b.first; });
++                const size_t half = order.size() / 2;
++                for (size_t k = 0; k < order.size(); ++k) {
++                    const int q = k < half ? 0 : 1;
++                    if (order[k].second < 0) hccd_ = q;
++                    else wccd_[(size_t) order[k].second] = q;
++                }
++            } else {
++                const int half = (n_ + (host_works_ ? 1 : 0)) / 2;
++                for (int j = 0; j < n_; ++j)
++                    wccd_[(size_t) j] = (j + (host_works_ ? 1 : 0)) < half ? 0 : 1;
++            }
++            ccd_map_.reserve((size_t) kMaxTasks);
++            int cnt[2] = {0, 0};
++            for (int q : wccd_) ++cnt[q];
++            if (host_works_) ++cnt[hccd_];
++            std::fprintf(stderr, "strata cpu pool: CCD-local queues on (STRATA_POOL_CCD_LOCAL=1): ccd0=%d threads, ccd1=%d threads\n",
++                         cnt[0], cnt[1]);
++        }
++    }
+     if (n_workers > 0) {
+         // recommend, never force: a count above what this CPU uses well runs as configured, with a plain warning
+         // (STRATA_NUMA_SPLIT on: workers on the other socket are the point, that case is not warned about)
+@@ -1216,6 +1249,20 @@ int ExpertPool::claim_slice(uint32_t epoch, int slice) {
+     }
+ }
+ 
++int ExpertPool::claim_ccd(uint32_t epoch, int q) {
++    CcdSync& cs = ccd_[q];
++    uint64_t h = cs.head.load(std::memory_order_acquire);
++    for (;;) {
++        if ((uint32_t) (h >> 32) != epoch) return -1;               // not this batch, or not a CCD-local batch
++        const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
++        if (i >= n) return -1;                                       // this CCD queue is exhausted
++        if (cs.head.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
++            const int idx = cs.base + (int) i;
++            return ccd_mapped_ ? (int) ccd_map_[(size_t) idx] : idx;
++        }
++    }
++}
++
+ bool ExpertPool::pf_acked() const {
+     for (int i = 0; i < n_; ++i)
+         if ((int32_t) (wack_[(size_t) i].load(std::memory_order_acquire) - pf_epoch_) < 0) return false;   // (epochs wrap: the difference decides)
+@@ -1269,6 +1316,7 @@ uint32_t ExpertPool::begin_batch(int n) {
+     // nothing adds to `done` until this batch's first claim - which the release below orders after the reset.
+     const uint32_t e = epoch_.load(std::memory_order_relaxed) + 1;   // only the host bumps the epoch
+     if (numa_phase()) {
++        ccd_batch_ = false;
+         // every slice's head, even a slice with no task, and never `head_`: for this epoch only the slice heads
+         // carry `e`, so a claim on `head_` fails, and every head left from an earlier batch is exhausted (pool.hpp)
+         for (int k = 0; k < numa_n_; ++k) {
+@@ -1278,7 +1326,45 @@ uint32_t ExpertPool::begin_batch(int n) {
+             ns.head.store(pack_head(e, (uint32_t) ns.tasks, 0), std::memory_order_release);
+         }
+         pub_ns_ = now_ns();
++    } else if (ccd_on_ && !per_worker_ && mode_ != 0 && n >= 2 && !(mode_ == 7 && dep_nb_ < 2)) {
++        ccd_batch_ = true;
++        int c0 = 0, c1 = 0;
++        if (mode_ == 7) {
++            // Partition by expert so each expert's gate/up tasks sit strictly before its down tasks in the same CCD queue.
++            // This keeps SplitBufMulti L3-local per CCD and guarantees zero deadlock even under cross-CCD stealing.
++            ccd_mapped_ = true;
++            if ((int) ccd_map_.size() < n) ccd_map_.resize((size_t) n);
++            const int e_split = dep_nb_ / 2;
++            const int ngu = dep_nb_ * dep_k_gu_;
++            int pos = 0;
++            ccd_[0].base = 0;
++            for (int ex = 0; ex < e_split; ++ex)
++                for (int p = 0; p < dep_k_gu_; ++p) ccd_map_[(size_t) pos++] = (uint16_t) (ex * dep_k_gu_ + p);
++            for (int ex = 0; ex < e_split; ++ex)
++                for (int p = 0; p < dep_k_dn_; ++p) ccd_map_[(size_t) pos++] = (uint16_t) (ngu + ex * dep_k_dn_ + p);
++            c0 = pos;
++            ccd_[1].base = c0;
++            for (int ex = e_split; ex < dep_nb_; ++ex)
++                for (int p = 0; p < dep_k_gu_; ++p) ccd_map_[(size_t) pos++] = (uint16_t) (ex * dep_k_gu_ + p);
++            for (int ex = e_split; ex < dep_nb_; ++ex)
++                for (int p = 0; p < dep_k_dn_; ++p) ccd_map_[(size_t) pos++] = (uint16_t) (ngu + ex * dep_k_dn_ + p);
++            c1 = pos - c0;
++        } else {
++            ccd_mapped_ = false;
++            c0 = n / 2;
++            c1 = n - c0;
++            ccd_[0].base = 0;
++            ccd_[1].base = c0;
++        }
++        ccd_[0].count = c0;
++        ccd_[1].count = c1;
++        ccd_[0].done.store(0, std::memory_order_relaxed);
++        ccd_[1].done.store(0, std::memory_order_relaxed);
++        ccd_[0].head.store(pack_head(e, (uint32_t) c0, 0), std::memory_order_release);
++        ccd_[1].head.store(pack_head(e, (uint32_t) c1, 0), std::memory_order_release);
+     } else {
++        ccd_batch_ = false;
++        ccd_mapped_ = false;
+         done_.store(0, std::memory_order_relaxed);
+         head_.store(pack_head(e, (uint32_t) n, 0), std::memory_order_release);
+     }
+@@ -1329,6 +1415,8 @@ void ExpertPool::wait_done(int n) {
+         uint32_t d = 0;
+         if (numa_phase())   // the slices' counts, each bounded by its tasks: the sum is n only when every slice is done
+             for (int k = 0; k < numa_n_; ++k) d += nsync_[(size_t) k].done.load(std::memory_order_acquire);
++        else if (ccd_batch_)
++            d = ccd_[0].done.load(std::memory_order_acquire) + ccd_[1].done.load(std::memory_order_acquire);
+         else
+             d = done_.load(std::memory_order_acquire);
+         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
+@@ -1404,12 +1492,22 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+         return;
+     }
+     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
++    const int my_ccd = !ccd_on_ ? 0 : (id >= 0 ? wccd_[(size_t) id] : hccd_);
+     for (;;) {
+         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
+         // other family's claim fail, so `mode_` is never read before a claim has succeeded (pool.hpp)
+         int ci = numa_n_ > 0 ? claim_slice(epoch, s) : -1;
+         const bool sliced = ci >= 0;
+-        if (!sliced) ci = claim(epoch);
++        int done_ccd = -1;
++        if (!sliced && ccd_on_) {
++            ci = claim_ccd(epoch, my_ccd);
++            if (ci >= 0) done_ccd = my_ccd;
++            else {
++                ci = claim_ccd(epoch, 1 - my_ccd);
++                if (ci >= 0) done_ccd = 1 - my_ccd;
++            }
++        }
++        if (!sliced && done_ccd < 0) ci = claim(epoch);
+         if (ci < 0) break;
+         const uint32_t i = (uint32_t) ci;
+         const bool dg_task = diag_pool_on() && mode_ >= 5;
+@@ -1483,6 +1581,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+             // the slice's last task stamps its drain time; read by the host once this thread has parked again
+             if (ns.done.fetch_add(1, std::memory_order_release) + 1 == t)
+                 ns.drained_ns.store(now_ns(), std::memory_order_relaxed);
++        } else if (done_ccd >= 0) {
++            ccd_[done_ccd].done.fetch_add(1, std::memory_order_release);
+         } else {
+             done_.fetch_add(1, std::memory_order_release);
+         }
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index 82aa468..d52f6b3 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -4119,7 +4119,11 @@ __global__ void __launch_bounds__(THREADS, 3) gr_down_q8_sm60_kernel(GrMulti m,
+ }
+ 
+ template <int T, int COLS = 8>
++#if defined(STRATA_SM60_OPT_BOUNDS)
++__global__ void __launch_bounds__(THREADS, (T >= 7 && COLS >= 16) ? 2 : ((T >= 7) ? 3 : 4)) gr_up_q8_sm60_kernel(GrMulti m, const float* __restrict__ part,
++#else
+ __global__ void __launch_bounds__(THREADS, 4) gr_up_q8_sm60_kernel(GrMulti m, const float* __restrict__ part,
++#endif
+                                                                    const float* __restrict__ ssg) {
+ #if defined(__CUDA_ARCH__)
+     static_assert((LR % 64) == 0 && (HC * COLS) % (WARPS * 2) == 0 && 32 % COLS == 0, "up sm60 geometry");
+@@ -4269,7 +4273,11 @@ __global__ void __launch_bounds__(384) gr_lo_q8_sm60_kernel(GrMulti m, const flo
+ }
+ 
+ template <int T, int COLS = 16>
++#if defined(STRATA_SM60_OPT_BOUNDS)
++__global__ void __launch_bounds__(THREADS, (T >= 7 && COLS >= 16) ? 2 : ((T >= 7) ? 3 : 4)) gr_up_q8_sm60_lo_kernel(GrMulti m) {
++#else
+ __global__ void __launch_bounds__(THREADS, 4) gr_up_q8_sm60_lo_kernel(GrMulti m) {
++#endif
+ #if defined(__CUDA_ARCH__)
+     static_assert((LR % 64) == 0 && (HC * COLS) % (WARPS * 2) == 0 && 32 % COLS == 0, "up sm60 lo geometry");
+     constexpr int P = pow2_ceil(T);
+diff --git a/engine/src/kernels/cuda/kq_dense_sm60.cuh b/engine/src/kernels/cuda/kq_dense_sm60.cuh
+index 3009376..4fef04c 100644
+--- a/engine/src/kernels/cuda/kq_dense_sm60.cuh
++++ b/engine/src/kernels/cuda/kq_dense_sm60.cuh
+@@ -124,7 +124,11 @@ inline std::size_t smem_bytes_tiled(int ncols, int tile_blks) {
+ }
+ 
+ template<int FMT, int NCOLS, int TPR>
++#if defined(STRATA_SM60_OPT_BOUNDS)
++__launch_bounds__(THREADS, ((FMT == 14 && NCOLS >= 4) || (NCOLS >= 7) || (FMT == 13 && NCOLS >= 4)) ? 2 : 3)
++#else
+ __launch_bounds__(THREADS, 3)
++#endif
+ __global__ void kernel_xmad_v6(const uint8_t* __restrict__ wq, const Q81Block* __restrict__ x, float* __restrict__ y,
+                                int n_in, int n_out, int tile_blks) {
+     extern __shared__ int4 kq_v6_smem[];
+diff --git a/engine/src/kernels/cuda/kq_expert_sm60.cuh b/engine/src/kernels/cuda/kq_expert_sm60.cuh
+index c1eee19..b1b1493 100644
+--- a/engine/src/kernels/cuda/kq_expert_sm60.cuh
++++ b/engine/src/kernels/cuda/kq_expert_sm60.cuh
+@@ -783,7 +783,11 @@ down_q8_512_kernel_sm60(const unsigned long long* __restrict__ grp_ptr,
+ 
+ // General Q8_0 down projection (any n_ff % 64 == 0, d_row % 8 == 0, e.g. n_ff=640 / 1024 / 2048):
+ // Coalesced LDG.64 (uint2) into 544B per-warp wbuf + clean tail for hb % 16 != 0.
++#if defined(STRATA_SM60_OPT_BOUNDS)
++__global__ void __launch_bounds__(256, 3)
++#else
+ __global__ void __launch_bounds__(256, 4)
++#endif
+ down_q8_gen_kernel_sm60(const unsigned long long* __restrict__ grp_ptr,
+                         const int32_t* __restrict__ grp_start,
+                         const int32_t* __restrict__ n_groups,
+@@ -957,7 +961,11 @@ __device__ __forceinline__ void eval_q8_0_row(const uint8_t* row, const uint4* s
+ // Fused gate + up + SwiGLU + q8_1 kernel for Q4_K (12), Q5_K (13), Q6_K (14), Q8_0 (8), IQ4_NL (20).
+ // Grid-stride over groups supports both VRAM-resident and PCIe-streamed calls.
+ template<int TG, bool FUSED, int NCM = GuCfg<TG>::NCM>
++#if defined(STRATA_SM60_OPT_BOUNDS)
++__global__ void __launch_bounds__(THREADS, (TG == 12 || TG == 13 || TG == 14) ? 2 : GuCfg<TG>::MIN_BLKS)
++#else
+ __global__ void __launch_bounds__(THREADS, GuCfg<TG>::MIN_BLKS)
++#endif
+ gu_kernel_xmad(const unsigned long long* __restrict__ grp_ptr,
+                const int32_t* __restrict__ grp_start,
+                const int32_t* __restrict__ n_groups,
+@@ -1473,7 +1481,11 @@ inline void launch_gu(const NativeExpertLayout& L, long long grid_groups, cudaSt
+ // K-quant (Q4_K=12, Q5_K=13, Q6_K=14) down projection: reuses eval_kq_row with TPR=8, DRB_KQ=64 (2 passes of 32 rows).
+ // For n_ff=512 (Qwen4-35B-A3B), each lane handles exactly 1 quarter of 64 values (0 loop overhead) and smem is 4.5 KB -> 6+ blks/SM!
+ template<int TD>
++#if defined(STRATA_SM60_OPT_BOUNDS)
++__global__ void __launch_bounds__(THREADS, (TD == 14) ? 2 : 3)
++#else
+ __global__ void __launch_bounds__(THREADS, 4)
++#endif
+ down_kq_kernel_xmad(const unsigned long long* __restrict__ grp_ptr,
+                     const int32_t* __restrict__ grp_start,
+                     const int32_t* __restrict__ n_groups,
+@@ -1552,7 +1564,11 @@ down_kq_kernel_xmad(const unsigned long long* __restrict__ grp_ptr,
+ 
+ // Q8_0 (8) and IQ4_NL (20) down projections: padded s16x2 staging + full-rate XMAD, DTPR=4, DRB=128.
+ template<int TD>
++#if defined(STRATA_SM60_OPT_BOUNDS)
++__global__ void __launch_bounds__(THREADS, 3)
++#else
+ __global__ void __launch_bounds__(THREADS, 4)
++#endif
+ down_b32_kernel_xmad(const unsigned long long* __restrict__ grp_ptr,
+                      const int32_t* __restrict__ grp_start,
+                      const int32_t* __restrict__ n_groups,
+diff --git a/engine/src/kernels/cuda/kv_stream.cu b/engine/src/kernels/cuda/kv_stream.cu
+index 727e807..bbdb9b6 100644
+--- a/engine/src/kernels/cuda/kv_stream.cu
++++ b/engine/src/kernels/cuda/kv_stream.cu
+@@ -231,6 +231,57 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
+     }
+ }
+ 
++// Opt-in STRATA_KV_COPY_UNIFIED=1: 4-way unrolled __ldg copy with unified run flattening to maximize in-flight PCIe TLPs on narrow links.
++__global__ void __launch_bounds__(256) copy_kernel_unified(KvStreamMap m, Runs r) {
++    const int need = m.ctl[2];
++    if (need <= 0) return;
++    int off[5];
++    off[0] = 0;
++#pragma unroll
++    for (int a = 0; a < 4; ++a) off[a + 1] = off[a] + (a < r.n ? (r.len[a] >> 4) : 0);
++    const int total16 = off[r.n];
++    const int tid = (int) threadIdx.x;
++    for (int k = (int) blockIdx.x; k < need; k += (int) gridDim.x) {
++        const long long b = m.miss_block[k], sl = m.miss_slot[k];
++        // Issue 4-way unrolled loads per run for large payloads, then handle small scale runs concurrently in flat index space.
++        int idx = tid;
++        for (; idx + 3 * 256 < total16; idx += 4 * 256) {
++            uint4 v[4];
++            uint4* d[4];
++#pragma unroll
++            for (int u = 0; u < 4; ++u) {
++                const int p = idx + u * 256;
++                int a = 0;
++                if (r.n > 1 && p >= off[1]) a = 1;
++                if (r.n > 2 && p >= off[2]) a = 2;
++                if (r.n > 3 && p >= off[3]) a = 3;
++                const int loc = p - off[a];
++                v[u] = __ldg(reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]) + loc);
++                d[u] = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]) + loc;
++            }
++#pragma unroll
++            for (int u = 0; u < 4; ++u) *d[u] = v[u];
++        }
++        for (; idx < total16; idx += 256) {
++            int a = 0;
++            if (r.n > 1 && idx >= off[1]) a = 1;
++            if (r.n > 2 && idx >= off[2]) a = 2;
++            if (r.n > 3 && idx >= off[3]) a = 3;
++            const int loc = idx - off[a];
++            reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a])[loc] =
++                __ldg(reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]) + loc);
++        }
++    }
++}
++
++inline bool kv_copy_unified_on() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_KV_COPY_UNIFIED");
++        return v != nullptr && v[0] == '1';
++    }();
++    return on;
++}
++
+ __global__ void reset_kernel(KvStreamMap m) {
+     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
+     for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
+@@ -283,7 +334,10 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
+     }
+     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+     check("resolve");
+-    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
++    if (kv_copy_unified_on())
++        copy_kernel_unified<<<112, 256, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
++    else
++        copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+     check("copy");
+ }
+ 
+diff --git a/engine/src/kernels/cuda/q8_sm60.cuh b/engine/src/kernels/cuda/q8_sm60.cuh
+index c617392..e60b2a8 100644
+--- a/engine/src/kernels/cuda/q8_sm60.cuh
++++ b/engine/src/kernels/cuda/q8_sm60.cuh
+@@ -47,6 +47,38 @@ __device__ __forceinline__ int xmad4(uint32_t w0, uint32_t w1, uint32_t w2, uint
+ __device__ __forceinline__ uint32_t s8_even_to_s16x2(uint32_t v) { return prmt(v, 0u, 0xA280u); }
+ __device__ __forceinline__ uint32_t s8_odd_to_s16x2(uint32_t v)  { return prmt(v, 0u, 0xB391u); }
+ 
++// Fast GP100 branchless int8x4 -> two __half2 conversions via 0x6400 exponent trick (exact for all int8 in [-128..127]):
++//   u8 = s8 ^ 0x80 -> 0x6400 | u8 = 1024.0h + u8 -> minus 1152.0h = float(s8).
++__device__ __forceinline__ void s8x4_to_h2(uint32_t v, __half2& lo, __half2& hi) {
++    const uint32_t u = v ^ 0x80808080u;
++    const uint32_t h0 = prmt(u, 0x64006400u, 0x5150u);
++    const uint32_t h1 = prmt(u, 0x64006400u, 0x5352u);
++    const __half2 bias = __halves2half2(__ushort_as_half(0xE480), __ushort_as_half(0xE480)); // -1152.0
++    lo = __hadd2(*reinterpret_cast<const __half2*>(&h0), bias);
++    hi = __hadd2(*reinterpret_cast<const __half2*>(&h1), bias);
++}
++
++__device__ __forceinline__ __half2 hfma2_x4(__half2 w0, __half2 w1, __half2 w2, __half2 w3, uint4 xv, __half2 acc) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
++    acc = __hfma2(w0, *reinterpret_cast<const __half2*>(&xv.x), acc);
++    acc = __hfma2(w1, *reinterpret_cast<const __half2*>(&xv.y), acc);
++    acc = __hfma2(w2, *reinterpret_cast<const __half2*>(&xv.z), acc);
++    acc = __hfma2(w3, *reinterpret_cast<const __half2*>(&xv.w), acc);
++    return acc;
++#else
++    (void) w0; (void) w1; (void) w2; (void) w3; (void) xv;
++    return acc;
++#endif
++}
++
++inline int hfma2_mode() {
++    static const int mode = [] {
++        const char* e = std::getenv("STRATA_GEMV_SM60_HFMA2");
++        return e ? std::atoi(e) : 0;
++    }();
++    return mode;   // 0 = stock XMAD (default), 1 = HFMA2 for NCOLS >= 4, 2 = HFMA2 for all NCOLS
++}
++
+ // Zero-padding XOR-swizzled uint4 slot index for 32-elem block lb and chunk i (0..3) -> 0 bank conflicts on uint4 LDS!
+ __device__ __forceinline__ int swz_u4(int lb, int i) {
+     return lb * 4 + (i ^ ((lb >> 1) & 3));
+@@ -199,6 +231,133 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
+     }
+ }
+ 
++// Opt-in GP100 HFMA2 variant (STRATA_GEMV_SM60_HFMA2=1): stages activations as 1/16-scaled __half2 (identical 64B/block
++// smem & swz_u4 layout -> zero overflow since |sum_{16}(w * x/16)| <= 16384 << 65504) and uses 2x-rate FP16 HFMA2 inner dot.
++template<int NCOLS, int TPR>
++__launch_bounds__(THREADS, 2)
++__global__ void kernel_hfma2(const int8_t* __restrict__ qs, const half* __restrict__ dpl, const Q81Block* __restrict__ x,
++                             float* __restrict__ y, int n_in, int n_out, int tile_b) {
++    extern __shared__ int4 q8sm60_smem[];
++    uint4* sx_u4 = reinterpret_cast<uint4*>(q8sm60_smem);
++    const int nb = n_in / 32;
++    const std::size_t col_u4 = std::size_t(tile_b) * 4u;
++    float* sd = reinterpret_cast<float*>(sx_u4 + std::size_t(NCOLS) * col_u4);
++
++    constexpr int RPB = THREADS / TPR;
++    const int lane = int(threadIdx.x) % TPR;
++    const int rloc = int(threadIdx.x) / TPR;
++    const int groups = (n_out + RPB - 1) / RPB;
++    const __half2 kInv16 = __float2half2_rn(0.0625f);
++
++    auto stage_tile = [&](int b0, int cur_b) {
++        for (int idx = int(threadIdx.x); idx < NCOLS * cur_b; idx += THREADS) {
++            const int j = idx / cur_b, lb = idx % cur_b;
++            const Q81Block* xb = x + std::size_t(j) * nb + (b0 + lb);
++            const uint32_t* src = reinterpret_cast<const uint32_t*>(xb->qs);
++            uint4* col_dst = sx_u4 + std::size_t(j) * col_u4;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                __half2 h0, h1, h2, h3;
++                s8x4_to_h2(src[2 * i], h0, h1);
++                s8x4_to_h2(src[2 * i + 1], h2, h3);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
++                h0 = __hmul2(h0, kInv16);
++                h1 = __hmul2(h1, kInv16);
++                h2 = __hmul2(h2, kInv16);
++                h3 = __hmul2(h3, kInv16);
++#endif
++                uint32_t u0, u1, u2, u3;
++                u0 = *reinterpret_cast<const uint32_t*>(&h0);
++                u1 = *reinterpret_cast<const uint32_t*>(&h1);
++                u2 = *reinterpret_cast<const uint32_t*>(&h2);
++                u3 = *reinterpret_cast<const uint32_t*>(&h3);
++                col_dst[swz_u4(lb, i)] = make_uint4(u0, u1, u2, u3);
++            }
++            sd[j * tile_b + lb] = __low2float(xb->ds) * 16.0f;
++        }
++        __syncthreads();
++    };
++
++    const bool single_tile = (nb <= tile_b);
++    if (single_tile) stage_tile(0, nb);
++
++    for (int g = int(blockIdx.x); g < groups; g += int(gridDim.x)) {
++        const int row = g * RPB + rloc;
++        float acc[NCOLS];
++#pragma unroll
++        for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
++
++        for (int b0 = 0; b0 < nb; b0 += tile_b) {
++            const int cur_b = (b0 + tile_b < nb) ? tile_b : (nb - b0);
++            if (!single_tile) stage_tile(b0, cur_b);
++
++            if (row < n_out) {
++                const uint4* w4 = reinterpret_cast<const uint4*>(qs + std::size_t(row) * n_in) + std::size_t(b0) * 2u;
++                const half* dr = dpl + std::size_t(row) * nb + b0;
++                const __half2 hzero = __float2half2_rn(0.0f);
++                for (int lb = lane; lb < cur_b; lb += TPR) {
++                    const uint4 a = __ldg(w4 + 2 * lb);
++                    const uint4 b = __ldg(w4 + 2 * lb + 1);
++                    const float dw = __half2float(__ldg(dr + lb));
++                    __half2 s[NCOLS];
++#pragma unroll
++                    for (int j = 0; j < NCOLS; ++j) s[j] = hzero;
++
++                    {
++                        __half2 w0, w1, w2, w3;
++                        s8x4_to_h2(a.x, w0, w1);
++                        s8x4_to_h2(a.y, w2, w3);
++                        const int u0 = swz_u4(lb, 0);
++#pragma unroll
++                        for (int j = 0; j < NCOLS; ++j)
++                            s[j] = hfma2_x4(w0, w1, w2, w3, sx_u4[std::size_t(j) * col_u4 + u0], s[j]);
++                    }
++                    {
++                        __half2 w0, w1, w2, w3;
++                        s8x4_to_h2(a.z, w0, w1);
++                        s8x4_to_h2(a.w, w2, w3);
++                        const int u1 = swz_u4(lb, 1);
++#pragma unroll
++                        for (int j = 0; j < NCOLS; ++j)
++                            s[j] = hfma2_x4(w0, w1, w2, w3, sx_u4[std::size_t(j) * col_u4 + u1], s[j]);
++                    }
++                    {
++                        __half2 w0, w1, w2, w3;
++                        s8x4_to_h2(b.x, w0, w1);
++                        s8x4_to_h2(b.y, w2, w3);
++                        const int u2 = swz_u4(lb, 2);
++#pragma unroll
++                        for (int j = 0; j < NCOLS; ++j)
++                            s[j] = hfma2_x4(w0, w1, w2, w3, sx_u4[std::size_t(j) * col_u4 + u2], s[j]);
++                    }
++                    {
++                        __half2 w0, w1, w2, w3;
++                        s8x4_to_h2(b.z, w0, w1);
++                        s8x4_to_h2(b.w, w2, w3);
++                        const int u3 = swz_u4(lb, 3);
++#pragma unroll
++                        for (int j = 0; j < NCOLS; ++j)
++                            s[j] = hfma2_x4(w0, w1, w2, w3, sx_u4[std::size_t(j) * col_u4 + u3], s[j]);
++                    }
++#pragma unroll
++                    for (int j = 0; j < NCOLS; ++j) {
++                        const float2 sf = __half22float2(s[j]);
++                        acc[j] = fmaf(dw * sd[j * tile_b + lb], sf.x + sf.y, acc[j]);
++                    }
++                }
++            }
++            if (!single_tile) __syncthreads();
++        }
++#pragma unroll
++        for (int j = 0; j < NCOLS; ++j) {
++            float v = acc[j];
++#pragma unroll
++            for (int o = TPR / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, TPR);
++            if (lane == 0 && row < n_out) y[std::size_t(j) * n_out + row] = v;
++        }
++    }
++}
++
+ inline int blocks_per_sm() {
+     static const int env = [] {
+         const char* e = std::getenv("STRATA_Q8_SM60_BPS");
+@@ -236,7 +395,12 @@ bool launch_one(const int8_t* qs, const half* d, const Q81Block* x, float* y, in
+     constexpr int RPB = THREADS / TPR;
+     const int groups = (n_out + RPB - 1) / RPB;
+     const int grid = (nb <= tb) ? (std::min)(groups, sm_count() * blocks_per_sm()) : groups;
+-    kernel<NCOLS, TPR><<<unsigned(grid), THREADS, smem, s>>>(qs, d, x, y, n_in, n_out, tb);
++    const int hm = hfma2_mode();
++    if (hm >= 2 || (hm == 1 && NCOLS >= 4)) {
++        kernel_hfma2<NCOLS, TPR><<<unsigned(grid), THREADS, smem, s>>>(qs, d, x, y, n_in, n_out, tb);
++    } else {
++        kernel<NCOLS, TPR><<<unsigned(grid), THREADS, smem, s>>>(qs, d, x, y, n_in, n_out, tb);
++    }
+     return true;
+ }
+ 
+diff --git a/engine/src/kernels/cuda/qsa_attn_sm60.cuh b/engine/src/kernels/cuda/qsa_attn_sm60.cuh
+index db562aa..9d4ebf8 100644
+--- a/engine/src/kernels/cuda/qsa_attn_sm60.cuh
++++ b/engine/src/kernels/cuda/qsa_attn_sm60.cuh
+@@ -17,6 +17,7 @@
+ #if !defined(__HIPCC__)
+ 
+ #include "strata/kernels/qsa_decode_attn.hpp"
++#include "strata/kernels/kv_q4.hpp"
+ #include "strata/kernels/kv_q8.hpp"
+ 
+ #include <cuda_fp16.h>
+@@ -55,6 +56,16 @@ __device__ __forceinline__ void s8x4_to_h2(uint32_t u, __half2& lo, __half2& hi)
+     hi = __hadd2(*reinterpret_cast<const __half2*>(&b), bias);
+ }
+ 
++// 4 unsigned 4-bit nibbles in bytes [0..3] (values 0..15) -> two __half2 in [-8.0, +7.0] via 0x6400 | q - 1032.0h.
++__device__ __forceinline__ void u4x4_to_h2(uint32_t nibs, __half2& lo, __half2& hi) {
++    uint32_t a, b;
++    asm("prmt.b32 %0, %1, %2, 0x5150;" : "=r"(a) : "r"(nibs), "r"(0x64006400u));
++    asm("prmt.b32 %0, %1, %2, 0x5352;" : "=r"(b) : "r"(nibs), "r"(0x64006400u));
++    const __half2 bias = __halves2half2(__ushort_as_half(0xE408), __ushort_as_half(0xE408)); // -1032.0h
++    lo = __hadd2(*reinterpret_cast<const __half2*>(&a), bias);
++    hi = __hadd2(*reinterpret_cast<const __half2*>(&b), bias);
++}
++
+ // 8-head reduce-scatter across 16 lanes (half-warp, 7 shuffles).
+ // Output: lanes (2*h, 2*h+1) hold the full 16-lane sum for head h = lane16 >> 1.
+ __device__ __forceinline__ float reduce8_16(float p0, float p1, float p2, float p3,
+@@ -73,7 +84,7 @@ __device__ __forceinline__ float reduce8_16(float p0, float p1, float p2, float
+     return s;
+ }
+ 
+-template <int TILE_C>
++template <int TILE_C, bool V_Q4 = false>
+ __global__ void __launch_bounds__(128, 6)
+ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
+                           const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+@@ -338,13 +349,7 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
+             tacc[h][0] = z2; tacc[h][1] = z2; tacc[h][2] = z2; tacc[h][3] = z2;
+         }
+ 
+-        auto fold_v8 = [&](int c, uint2 vraw, uint16_t vsc_b) {
+-            __half2 vh0, vh1, vh2, vh3;
+-            s8x4_to_h2(vraw.x, vh0, vh1);
+-            s8x4_to_h2(vraw.y, vh2, vh3);
+-            const __half2 sc2 = __half2half2(__ushort_as_half(vsc_b));
+-            vh0 = __hmul2(vh0, sc2); vh1 = __hmul2(vh1, sc2);
+-            vh2 = __hmul2(vh2, sc2); vh3 = __hmul2(vh3, sc2);
++        auto fold_v_h2 = [&](int c, __half2 vh0, __half2 vh1, __half2 vh2, __half2 vh3) {
+             const uint4 p0 = *reinterpret_cast<const uint4*>(&sm.spt_dup[c][0]);
+             const uint4 p1 = *reinterpret_cast<const uint4*>(&sm.spt_dup[c][4]);
+             const __half2* ph0 = reinterpret_cast<const __half2*>(&p0);
+@@ -367,32 +372,68 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
+             }
+         };
+ 
+-        int c = warp;
+-        for (; c + 12 < n_here; c += 16) {
+-            const int r0 = srow[c], r1 = srow[c + 4], r2 = srow[c + 8], r3 = srow[c + 12];
+-            if ((r0 | r1 | r2 | r3) >= 0) {
+-                const uint2 vr0 = v8[(long long) r0 * 32 + lane];
+-                const uint2 vr1 = v8[(long long) r1 * 32 + lane];
+-                const uint2 vr2 = v8[(long long) r2 * 32 + lane];
+-                const uint2 vr3 = v8[(long long) r3 * 32 + lane];
+-                const uint16_t s0 = p.v_scale[(long long) r0 * 4 + v_grp];
+-                const uint16_t s1 = p.v_scale[(long long) r1 * 4 + v_grp];
+-                const uint16_t s2 = p.v_scale[(long long) r2 * 4 + v_grp];
+-                const uint16_t s3 = p.v_scale[(long long) r3 * 4 + v_grp];
+-                fold_v8(c,      vr0, s0);
+-                fold_v8(c + 4,  vr1, s1);
+-                fold_v8(c + 8,  vr2, s2);
+-                fold_v8(c + 12, vr3, s3);
+-            } else {
+-                if (r0 >= 0) fold_v8(c,      v8[(long long) r0 * 32 + lane], p.v_scale[(long long) r0 * 4 + v_grp]);
+-                if (r1 >= 0) fold_v8(c + 4,  v8[(long long) r1 * 32 + lane], p.v_scale[(long long) r1 * 4 + v_grp]);
+-                if (r2 >= 0) fold_v8(c + 8,  v8[(long long) r2 * 32 + lane], p.v_scale[(long long) r2 * 4 + v_grp]);
+-                if (r3 >= 0) fold_v8(c + 12, v8[(long long) r3 * 32 + lane], p.v_scale[(long long) r3 * 4 + v_grp]);
++        if constexpr (!V_Q4) {
++            auto fold_v8 = [&](int c, uint2 vraw, uint16_t vsc_b) {
++                __half2 vh0, vh1, vh2, vh3;
++                s8x4_to_h2(vraw.x, vh0, vh1);
++                s8x4_to_h2(vraw.y, vh2, vh3);
++                const __half2 sc2 = __half2half2(__ushort_as_half(vsc_b));
++                fold_v_h2(c, __hmul2(vh0, sc2), __hmul2(vh1, sc2), __hmul2(vh2, sc2), __hmul2(vh3, sc2));
++            };
++
++            int c = warp;
++            for (; c + 12 < n_here; c += 16) {
++                const int r0 = srow[c], r1 = srow[c + 4], r2 = srow[c + 8], r3 = srow[c + 12];
++                if ((r0 | r1 | r2 | r3) >= 0) {
++                    const uint2 vr0 = v8[(long long) r0 * 32 + lane];
++                    const uint2 vr1 = v8[(long long) r1 * 32 + lane];
++                    const uint2 vr2 = v8[(long long) r2 * 32 + lane];
++                    const uint2 vr3 = v8[(long long) r3 * 32 + lane];
++                    const uint16_t s0 = p.v_scale[(long long) r0 * 4 + v_grp];
++                    const uint16_t s1 = p.v_scale[(long long) r1 * 4 + v_grp];
++                    const uint16_t s2 = p.v_scale[(long long) r2 * 4 + v_grp];
++                    const uint16_t s3 = p.v_scale[(long long) r3 * 4 + v_grp];
++                    fold_v8(c,      vr0, s0);
++                    fold_v8(c + 4,  vr1, s1);
++                    fold_v8(c + 8,  vr2, s2);
++                    fold_v8(c + 12, vr3, s3);
++                } else {
++                    if (r0 >= 0) fold_v8(c,      v8[(long long) r0 * 32 + lane], p.v_scale[(long long) r0 * 4 + v_grp]);
++                    if (r1 >= 0) fold_v8(c + 4,  v8[(long long) r1 * 32 + lane], p.v_scale[(long long) r1 * 4 + v_grp]);
++                    if (r2 >= 0) fold_v8(c + 8,  v8[(long long) r2 * 32 + lane], p.v_scale[(long long) r2 * 4 + v_grp]);
++                    if (r3 >= 0) fold_v8(c + 12, v8[(long long) r3 * 32 + lane], p.v_scale[(long long) r3 * 4 + v_grp]);
++                }
++            }
++            for (; c < n_here; c += 4) {
++                const int r0 = srow[c];
++                if (r0 >= 0) fold_v8(c, v8[(long long) r0 * 32 + lane], p.v_scale[(long long) r0 * 4 + v_grp]);
++            }
++        } else {
++            // Hybrid K8V4: rotated q4_0 V (144 B/row = 8 x 18B block_q4_0). 2-byte aligned loads via uint16_t.
++            constexpr int kQ4RowBytes = (kHD / QK4_0) * (int) sizeof(block_q4_0);
++            const int b = lane >> 2;
++            const int sub = lane & 3;
++            const int qs_off = (sub & 1) ? 8 : 0;
++            const int nib_sh = (sub >= 2) ? 4 : 0;
++            auto fold_v4 = [&](int c, int r) {
++                const uint8_t* blk_p = p.v_q4 + (long long) r * kQ4RowBytes + b * (int) sizeof(block_q4_0);
++                const uint16_t* u16p = reinterpret_cast<const uint16_t*>(blk_p);
++                const uint16_t d_bits = __ldg(u16p);
++                const uint16_t* qp = reinterpret_cast<const uint16_t*>(blk_p + 2 + qs_off);
++                const uint32_t w0 = (uint32_t) __ldg(qp)     | ((uint32_t) __ldg(qp + 1) << 16);
++                const uint32_t w1 = (uint32_t) __ldg(qp + 2) | ((uint32_t) __ldg(qp + 3) << 16);
++                const uint32_t n0 = (w0 >> nib_sh) & 0x0F0F0F0Fu;
++                const uint32_t n1 = (w1 >> nib_sh) & 0x0F0F0F0Fu;
++                __half2 vh0, vh1, vh2, vh3;
++                u4x4_to_h2(n0, vh0, vh1);
++                u4x4_to_h2(n1, vh2, vh3);
++                const __half2 sc2 = __half2half2(__ushort_as_half(d_bits));
++                fold_v_h2(c, __hmul2(vh0, sc2), __hmul2(vh1, sc2), __hmul2(vh2, sc2), __hmul2(vh3, sc2));
++            };
++            for (int c = warp; c < n_here; c += 4) {
++                const int r0 = srow[c];
++                if (r0 >= 0) fold_v4(c, r0);
+             }
+-        }
+-        for (; c < n_here; c += 4) {
+-            const int r0 = srow[c];
+-            if (r0 >= 0) fold_v8(c, v8[(long long) r0 * 32 + lane], p.v_scale[(long long) r0 * 4 + v_grp]);
+         }
+ 
+         // Reduce 4 warps into FP32 out_acc[kG], 2 heads at a time
+@@ -527,10 +568,18 @@ inline bool sm60_hfma2_attn_enabled() {
+     return ok_dev[dev] == 2;
+ }
+ 
++inline bool sm60_hfma2_hybrid_enabled() {
++    static const bool env_on = [] {
++        const char* v = std::getenv("STRATA_ATTN_SM60_HYBRID");
++        return v != nullptr && v[0] == '1';
++    }();
++    return env_on && sm60_hfma2_attn_enabled();
++}
++
+ inline void launch_sm60_hfma2_batch(const float* q, const QsaAttnPools& pools,
+                                     const int32_t* ids, const int32_t* steps,
+                                     int64_t cap, const QsaShapes& s, float* scratch,
+-                                    float* attn, int64_t n_q, cudaStream_t st) {
++                                    float* attn, int64_t n_q, cudaStream_t st, bool v_q4 = false) {
+     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+     const float scale = 1.0f / sqrtf((float) kHD);
+     const int n_chunks_64  = (int) ((cap + 63) / 64);
+@@ -552,15 +601,25 @@ inline void launch_sm60_hfma2_batch(const float* q, const QsaAttnPools& pools,
+     const dim3 grid((unsigned) n_splits, (unsigned) s.n_head_kv, (unsigned) n_q);
+ 
+     if (use_tc64) {
+-        attn_split_q8_sm60_kernel<64><<<grid, 128, 0, st>>>(
+-            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+-            part_acc, part_m, part_l, n_splits, (int) cap, stride);
++        if (v_q4)
++            attn_split_q8_sm60_kernel<64, true><<<grid, 128, 0, st>>>(
++                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
++                part_acc, part_m, part_l, n_splits, (int) cap, stride);
++        else
++            attn_split_q8_sm60_kernel<64, false><<<grid, 128, 0, st>>>(
++                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
++                part_acc, part_m, part_l, n_splits, (int) cap, stride);
+         attn_merge_sm60_w32_kernel<64><<<dim3((unsigned) s.n_head * 8u, (unsigned) n_q), 32, 0, st>>>(
+             part_acc, part_m, part_l, n_splits, steps, attn, stride, (int) s.n_head);
+     } else {
+-        attn_split_q8_sm60_kernel<128><<<grid, 128, 0, st>>>(
+-            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+-            part_acc, part_m, part_l, n_splits, (int) cap, stride);
++        if (v_q4)
++            attn_split_q8_sm60_kernel<128, true><<<grid, 128, 0, st>>>(
++                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
++                part_acc, part_m, part_l, n_splits, (int) cap, stride);
++        else
++            attn_split_q8_sm60_kernel<128, false><<<grid, 128, 0, st>>>(
++                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
++                part_acc, part_m, part_l, n_splits, (int) cap, stride);
+         attn_merge_sm60_w32_kernel<128><<<dim3((unsigned) s.n_head * 8u, (unsigned) n_q), 32, 0, st>>>(
+             part_acc, part_m, part_l, n_splits, steps, attn, stride, (int) s.n_head);
+     }
+diff --git a/engine/src/kernels/cuda/qsa_decode_attn.cu b/engine/src/kernels/cuda/qsa_decode_attn.cu
+index 62097cc..d1618c0 100644
+--- a/engine/src/kernels/cuda/qsa_decode_attn.cu
++++ b/engine/src/kernels/cuda/qsa_decode_attn.cu
+@@ -1143,8 +1143,11 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
+     cudaStream_t st = (cudaStream_t) stream;
+ #if !defined(__HIPCC__)
+     if constexpr (G == 8 && HD == 256 && KV_Q8_GROUP == 64) {
+-        if (attn_kv_mode(pools) == 1 && !lane_cell_attn() && sm60_attn::sm60_hfma2_attn_enabled()) {
+-            sm60_attn::launch_sm60_hfma2_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, st);
++        const int km = attn_kv_mode(pools);
++        const bool sm60_ok = (km == 1 && sm60_attn::sm60_hfma2_attn_enabled()) ||
++                             (km == 3 && sm60_attn::sm60_hfma2_hybrid_enabled());
++        if (sm60_ok && !lane_cell_attn()) {
++            sm60_attn::launch_sm60_hfma2_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, st, km == 3);
+             const cudaError_t e = cudaGetLastError();
+             if (e != cudaSuccess) {
+                 std::fprintf(stderr, "qsa_decode_attn_batch (sm60_hfma2): %s\n", cudaGetErrorString(e));
+@@ -1264,7 +1267,8 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
+     bool per_row = lane_cell_rows;
+ #if !defined(__HIPCC__)
+     if constexpr (G == 8 && HD == 256 && KV_Q8_GROUP == 64) {
+-        if (kv_mode == 1 && sm60_attn::sm60_hfma2_attn_enabled()) per_row = true;
++        if ((kv_mode == 1 && sm60_attn::sm60_hfma2_attn_enabled()) ||
++            (kv_mode == 3 && sm60_attn::sm60_hfma2_hybrid_enabled())) per_row = true;
+     }
+ #endif
+     for (int64_t r = 0; !per_row && r < n_q; ++r) {
+@@ -1351,8 +1355,10 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
+     cudaStream_t st = (cudaStream_t) stream;
+ #if !defined(__HIPCC__)
+     if constexpr (G == 8 && HD == 256 && KV_Q8_GROUP == 64) {
+-        if (kv_mode == 1 && !lane_cell_attn() && sm60_attn::sm60_hfma2_attn_enabled()) {
+-            sm60_attn::launch_sm60_hfma2_batch(q, pools, ids, step, cap, s, scratch, attn, 1, st);
++        const bool sm60_ok = (kv_mode == 1 && sm60_attn::sm60_hfma2_attn_enabled()) ||
++                             (kv_mode == 3 && sm60_attn::sm60_hfma2_hybrid_enabled());
++        if (sm60_ok && !lane_cell_attn()) {
++            sm60_attn::launch_sm60_hfma2_batch(q, pools, ids, step, cap, s, scratch, attn, 1, st, kv_mode == 3);
+             const cudaError_t e = cudaGetLastError();
+             if (e != cudaSuccess) {
+                 std::fprintf(stderr, "qsa_decode_attn (sm60_hfma2): %s\n", cudaGetErrorString(e));
+diff --git a/engine/src/kernels/cuda/vhead_bitplane.cu b/engine/src/kernels/cuda/vhead_bitplane.cu
+index db224e9..58ba609 100644
+--- a/engine/src/kernels/cuda/vhead_bitplane.cu
++++ b/engine/src/kernels/cuda/vhead_bitplane.cu
+@@ -70,6 +70,44 @@ static_assert(sizeof(Q81Block) == 36);
+ #define STRATA_VHEAD_SM80 0
+ #endif
+ 
++#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 600)
++#define STRATA_VHEAD_SM60 1
++#else
++#define STRATA_VHEAD_SM60 0
++#endif
++
++__device__ __forceinline__ uint32_t vhead_prmt(uint32_t a, uint32_t b, uint32_t sel) {
++#if !defined(__HIPCC__)
++    uint32_t r;
++    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
++    return r;
++#else
++    (void) b; (void) sel; return a;
++#endif
++}
++
++__device__ __forceinline__ int vhead_xmad2(uint32_t a, uint32_t b, int c) {
++#if !defined(__HIPCC__)
++    int r;
++    asm("{\n\t"
++        ".reg .s16 a0, a1, b0, b1;\n\t"
++        "mov.b32 {a0, a1}, %1;\n\t"
++        "mov.b32 {b0, b1}, %2;\n\t"
++        "mad.wide.s16 %0, a0, b0, %3;\n\t"
++        "mad.wide.s16 %0, a1, b1, %0;\n\t"
++        "}"
++        : "=r"(r) : "r"(a), "r"(b), "r"(c));
++    return r;
++#else
++    const int16_t a0 = (int16_t)(a & 0xFFFFu), a1 = (int16_t)(a >> 16);
++    const int16_t b0 = (int16_t)(b & 0xFFFFu), b1 = (int16_t)(b >> 16);
++    return c + (int)a0 * (int)b0 + (int)a1 * (int)b1;
++#endif
++}
++
++__device__ __forceinline__ uint32_t vhead_s8_even_s16x2(uint32_t v) { return vhead_prmt(v, 0u, 0xA280u); }
++__device__ __forceinline__ uint32_t vhead_s8_odd_s16x2(uint32_t v)  { return vhead_prmt(v, 0u, 0xB391u); }
++
+ __device__ __forceinline__ int32_t float_to_ordered(float f) {
+     const int32_t i = __float_as_int(f);
+     return i >= 0 ? i : (i ^ 0x7fffffff);
+@@ -537,6 +575,203 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
+ #endif
+ }
+ 
++// ---- Stage 1 Screen for Pascal GP100 (sm_60): opt-in STRATA_VHEAD_BITPLANE_SM60=1 ----
++// Streams the exact same 4-bit coalesced hi_tiled plane using GP100 native 16-bit XMAD (mad.wide.s16),
++// accumulating exact per-lane partial dots and reducing across the 4-lane tig group once after the K loop.
++template <bool IS_Q6K, int MAX_T>
++__global__ void __launch_bounds__(128, 4) vhead_stage1_sm60_kernel(
++    const void* __restrict__ hi_tiled, const uint16_t* __restrict__ d_tiled, const float* __restrict__ rho,
++    const Q81Block* __restrict__ xq, const float* __restrict__ x_norm, const float* __restrict__ x_sum,
++    int n_in, int n_out, int t_off, int t_cnt,
++    int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi) {
++#if STRATA_VHEAD_SM60
++    constexpr int WARPS = 4;
++    const int tid = (int) threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int g = lane >> 2;
++    const int tig = lane & 3;
++    const int nb32 = n_in >> 5;
++    const int n_scales = IS_Q6K ? (n_in >> 4) : nb32;
++    const int n_tiles = (n_out + 15) >> 4;
++    const int tile = (int) blockIdx.x * WARPS + warp;
++    if (tile >= n_tiles) return;
++
++    // 8 blocks of 32 int8s staged as 16 s16x2 words (64B/block): MAX_T <= 8 -> <= 4.9 KB smem!
++    __shared__ uint2 s_xq[MAX_T * 8 * 8];   // [t][b][quad=0..7] -> (even_s16x2, odd_s16x2)
++    __shared__ float s_dx[MAX_T * 8];
++    __shared__ float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
++    __shared__ float s_xnorm[MAX_T];
++
++    if (tid < MAX_T) s_xnorm[tid] = tid < t_cnt ? x_norm[t_off + tid] : 0.0f;
++
++    const int r_base = tile << 4;
++    const int r0 = r_base + g;
++    const int r1 = r_base + 8 + g;
++    const bool v0 = r0 < n_out;
++    const bool v1 = r1 < n_out;
++
++    float acc0[MAX_T];
++    float acc1[MAX_T];
++#pragma unroll
++    for (int t = 0; t < MAX_T; ++t) {
++        acc0[t] = 0.0f;
++        acc1[t] = 0.0f;
++    }
++
++    const uint2* hi2_base = reinterpret_cast<const uint2*>(hi_tiled) + (size_t) tile * nb32 * 32u + lane;
++    const uint32_t* hi1_base = reinterpret_cast<const uint32_t*>(hi_tiled) + (size_t) tile * n_scales * 32u + lane;
++    const uint16_t* dt_base = d_tiled + (size_t) tile * n_scales * 16u;
++
++    for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
++        for (int idx = tid; idx < MAX_T * 8; idx += 128) {
++            const int t = idx >> 3;
++            const int b = idx & 7;
++            if (t < t_cnt) {
++                const int tg = t_off + t;
++                const Q81Block& blk = xq[(size_t) tg * nb32 + k_blk0 + b];
++                const float dx = __low2float(blk.ds);
++                s_dx[idx] = IS_Q6K ? (4.0f * dx) : (16.0f * dx);
++                if constexpr (IS_Q6K) {
++                    s_xsum[t * 16 + 2 * b + 0] = 2.0f * x_sum[(size_t) tg * n_scales + (k_blk0 + b) * 2 + 0];
++                    s_xsum[t * 16 + 2 * b + 1] = 2.0f * x_sum[(size_t) tg * n_scales + (k_blk0 + b) * 2 + 1];
++                } else {
++                    s_xsum[idx] = 8.0f * x_sum[(size_t) tg * n_scales + (k_blk0 + b)];
++                }
++                const uint32_t* src32 = reinterpret_cast<const uint32_t*>(blk.qs);
++#pragma unroll
++                for (int q = 0; q < 8; ++q) {
++                    const uint32_t v = src32[q];
++                    s_xq[idx * 8 + q] = make_uint2(vhead_s8_even_s16x2(v), vhead_s8_odd_s16x2(v));
++                }
++            } else {
++                s_dx[idx] = 0.0f;
++                if constexpr (IS_Q6K) {
++                    s_xsum[t * 16 + 2 * b + 0] = 0.0f;
++                    s_xsum[t * 16 + 2 * b + 1] = 0.0f;
++                } else {
++                    s_xsum[idx] = 0.0f;
++                }
++#pragma unroll
++                for (int q = 0; q < 8; ++q) s_xq[idx * 8 + q] = make_uint2(0u, 0u);
++            }
++        }
++        __syncthreads();
++
++        if constexpr (!IS_Q6K) {
++#pragma unroll
++            for (int b = 0; b < 8; ++b) {
++                const uint2 pk = __ldg(hi2_base + (size_t) (k_blk0 + b) * 32u);
++                const uint32_t a0 = unpack_s4x4((uint16_t) (pk.x & 0xFFFFu));
++                const uint32_t a1 = unpack_s4x4((uint16_t) (pk.x >> 16));
++                const uint32_t a2 = unpack_s4x4((uint16_t) (pk.y & 0xFFFFu));
++                const uint32_t a3 = unpack_s4x4((uint16_t) (pk.y >> 16));
++
++                const uint32_t a0e = vhead_s8_even_s16x2(a0), a0o = vhead_s8_odd_s16x2(a0);
++                const uint32_t a1e = vhead_s8_even_s16x2(a1), a1o = vhead_s8_odd_s16x2(a1);
++                const uint32_t a2e = vhead_s8_even_s16x2(a2), a2o = vhead_s8_odd_s16x2(a2);
++                const uint32_t a3e = vhead_s8_even_s16x2(a3), a3o = vhead_s8_odd_s16x2(a3);
++
++                const uint16_t* db = dt_base + (size_t) (k_blk0 + b) * 16u;
++                const float dw0 = __half2float(__ushort_as_half(__ldg(db + g)));
++                const float dw1 = __half2float(__ushort_as_half(__ldg(db + 8 + g)));
++
++#pragma unroll
++                for (int t = 0; t < MAX_T; ++t) {
++                    const uint2 x0 = s_xq[(t * 8 + b) * 8 + tig];
++                    const uint2 x1 = s_xq[(t * 8 + b) * 8 + 4 + tig];
++                    int d0 = vhead_xmad2(a0e, x0.x, 0);
++                    d0 = vhead_xmad2(a0o, x0.y, d0);
++                    d0 = vhead_xmad2(a2e, x1.x, d0);
++                    d0 = vhead_xmad2(a2o, x1.y, d0);
++
++                    int d1 = vhead_xmad2(a1e, x0.x, 0);
++                    d1 = vhead_xmad2(a1o, x0.y, d1);
++                    d1 = vhead_xmad2(a3e, x1.x, d1);
++                    d1 = vhead_xmad2(a3o, x1.y, d1);
++
++                    const float dx = s_dx[t * 8 + b];
++                    const float xs = (tig == 0) ? s_xsum[t * 8 + b] : 0.0f;
++                    acc0[t] = fmaf(dw0, fmaf(dx, (float) d0, xs), acc0[t]);
++                    acc1[t] = fmaf(dw1, fmaf(dx, (float) d1, xs), acc1[t]);
++                }
++            }
++        } else {
++#pragma unroll
++            for (int sb = 0; sb < 16; ++sb) {
++                const int b = sb >> 1;
++                const int half16 = sb & 1;
++                const int gsub = k_blk0 * 2 + sb;
++                const uint32_t pk = __ldg(hi1_base + (size_t) gsub * 32u);
++                const uint32_t a0 = unpack_s4x4((uint16_t) (pk & 0xFFFFu));
++                const uint32_t a1 = unpack_s4x4((uint16_t) (pk >> 16));
++                const uint32_t a0e = vhead_s8_even_s16x2(a0), a0o = vhead_s8_odd_s16x2(a0);
++                const uint32_t a1e = vhead_s8_even_s16x2(a1), a1o = vhead_s8_odd_s16x2(a1);
++
++                const uint16_t* db = dt_base + (size_t) gsub * 16u;
++                const float dw0 = __half2float(__ushort_as_half(__ldg(db + g)));
++                const float dw1 = __half2float(__ushort_as_half(__ldg(db + 8 + g)));
++
++#pragma unroll
++                for (int t = 0; t < MAX_T; ++t) {
++                    const uint2 xv = s_xq[(t * 8 + b) * 8 + half16 * 4 + tig];
++                    int d0 = vhead_xmad2(a0e, xv.x, 0);
++                    d0 = vhead_xmad2(a0o, xv.y, d0);
++                    int d1 = vhead_xmad2(a1e, xv.x, 0);
++                    d1 = vhead_xmad2(a1o, xv.y, d1);
++
++                    const float dx = s_dx[t * 8 + b];
++                    const float xs = (tig == 0) ? s_xsum[t * 16 + sb] : 0.0f;
++                    acc0[t] = fmaf(dw0, fmaf(dx, (float) d0, xs), acc0[t]);
++                    acc1[t] = fmaf(dw1, fmaf(dx, (float) d1, xs), acc1[t]);
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    const float rho0 = v0 ? __ldg(rho + r0) : 0.0f;
++    const float rho1 = v1 ? __ldg(rho + r1) : 0.0f;
++
++#pragma unroll
++    for (int t = 0; t < MAX_T; ++t) {
++        if (t >= t_cnt) break;
++        float ap0 = acc0[t];
++        float ap1 = acc1[t];
++        ap0 += __shfl_xor_sync(0xffffffffu, ap0, 1);
++        ap0 += __shfl_xor_sync(0xffffffffu, ap0, 2);
++        ap1 += __shfl_xor_sync(0xffffffffu, ap1, 1);
++        ap1 += __shfl_xor_sync(0xffffffffu, ap1, 2);
++
++        const float xn = s_xnorm[t];
++        const float rad0 = rho0 * xn;
++        const float rad1 = rho1 * xn;
++        const float lo0 = v0 ? (ap0 - rad0) : -1e30f;
++        const float hi0 = v0 ? (ap0 + rad0) : -1e38f;
++        const float lo1 = v1 ? (ap1 - rad1) : -1e30f;
++        const float hi1 = v1 ? (ap1 + rad1) : -1e38f;
++
++        float tile_lo = fmaxf(lo0, lo1);
++        float tile_hi = fmaxf(hi0, hi1);
++#pragma unroll
++        for (int o = 4; o < 32; o <<= 1) {
++            tile_lo = fmaxf(tile_lo, __shfl_xor_sync(0xffffffffu, tile_lo, o));
++            tile_hi = fmaxf(tile_hi, __shfl_xor_sync(0xffffffffu, tile_hi, o));
++        }
++        if (lane == 0) {
++            const int tc = t_off + t;
++            d_tile_hi[(size_t) tc * (size_t) n_tiles + (size_t) tile] = tile_hi;
++            if (tile_lo > ordered_to_float(*reinterpret_cast<volatile int32_t*>(d_max_lo + tc))) {
++                atomic_max_float(d_max_lo + tc, tile_lo);
++            }
++        }
++    }
++#else
++    (void) hi_tiled; (void) d_tiled; (void) rho; (void) xq; (void) x_norm; (void) x_sum;
++    (void) n_in; (void) n_out; (void) t_off; (void) t_cnt; (void) d_max_lo; (void) d_tile_hi;
++#endif
++}
++
+ // ---- Exact dot helpers for Stage 2 ----
+ __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__ raw_w, int row,
+                                                      const Q81Block* __restrict__ xt, int nb32, int lane) {
+@@ -552,7 +787,12 @@ __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__
+         for (int j = 0; j < 8; ++j) {
+             const uint8_t* p = blk + 2 + j * 4;
+             const int wv = (int) ((uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24));
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 600
++            dot = vhead_xmad2(vhead_s8_even_s16x2((uint32_t) wv), vhead_s8_even_s16x2((uint32_t) x4[j]), dot);
++            dot = vhead_xmad2(vhead_s8_odd_s16x2((uint32_t) wv), vhead_s8_odd_s16x2((uint32_t) x4[j]), dot);
++#else
+             dot = STRATA_DP4A(wv, x4[j], dot);
++#endif
+         }
+         sum = fmaf(dw * dx, (float) dot, sum);
+     }
+@@ -661,20 +901,36 @@ int current_cc() {
+ #endif
+ }
+ 
++bool vhead_bitplane_sm60_optin() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_VHEAD_BITPLANE_SM60");
++        return v != nullptr && std::atoi(v) != 0;
++    }();
++    return on;
++}
++
+ }  // namespace
+ 
+ bool vhead_bitplane_supported() {
+-    return current_cc() >= 80;
++    const int cc = current_cc();
++    return cc >= 80 || (cc == 60 && vhead_bitplane_sm60_optin());
+ }
+ 
+ bool vhead_bitplane_enabled() {
+-    // Opt-in via STRATA_VHEAD_BITPLANE=1: keeps ~400 MiB VRAM available for the expert cache on partial-VRAM cards
+-    // and avoids Stage-2 tile-survival spikes on outlier-heavy LLM activations (especially Q6_K).
++    // Opt-in via STRATA_VHEAD_BITPLANE=1 (sm_80+) or STRATA_VHEAD_BITPLANE_SM60=1 (sm_60): keeps ~400 MiB VRAM
++    // available for the expert cache on partial-VRAM cards and avoids Stage-2 tile-survival spikes on outlier-heavy
++    // LLM activations (especially Q6_K).
++    const int cc = current_cc();
++    if (cc == 60) {
++        if (!vhead_bitplane_sm60_optin()) return false;
++        const char* v = std::getenv("STRATA_VHEAD_BITPLANE");
++        return v == nullptr || std::atoi(v) != 0;
++    }
+     static const bool env = [] {
+         const char* v = std::getenv("STRATA_VHEAD_BITPLANE");
+         return v != nullptr && std::atoi(v) != 0;
+     }();
+-    return env && vhead_bitplane_supported();
++    return env && cc >= 80;
+ }
+ 
+ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out) {
+@@ -771,22 +1027,54 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
+     }
+ 
+     const unsigned grid_s1 = (unsigned) ((h->n_tiles + 3) / 4);
+-    const int ntiles = T <= 8 ? 1 : 2;
+-
+-    if (is_q6k) {
+-        if (ntiles == 1)
+-            vhead_stage1_tc_kernel<true, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
+-                                                                    h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
+-        else
+-            vhead_stage1_tc_kernel<true, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
+-                                                                    h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
++    if (current_cc() == 60) {
++        for (int t0 = 0; t0 < T; t0 += 8) {
++            const int tc = (T - t0) < 8 ? (T - t0) : 8;
++            if (is_q6k) {
++                if (tc == 1)
++                    vhead_stage1_sm60_kernel<true, 1><<<grid_s1, 128, 0, s>>>(
++                        h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, t0, tc, h->d_max_lo, h->d_tile_hi);
++                else if (tc == 2)
++                    vhead_stage1_sm60_kernel<true, 2><<<grid_s1, 128, 0, s>>>(
++                        h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, t0, tc, h->d_max_lo, h->d_tile_hi);
++                else if (tc <= 4)
++                    vhead_stage1_sm60_kernel<true, 4><<<grid_s1, 128, 0, s>>>(
++                        h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, t0, tc, h->d_max_lo, h->d_tile_hi);
++                else
++                    vhead_stage1_sm60_kernel<true, 8><<<grid_s1, 128, 0, s>>>(
++                        h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, t0, tc, h->d_max_lo, h->d_tile_hi);
++            } else {
++                if (tc == 1)
++                    vhead_stage1_sm60_kernel<false, 1><<<grid_s1, 128, 0, s>>>(
++                        h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, t0, tc, h->d_max_lo, h->d_tile_hi);
++                else if (tc == 2)
++                    vhead_stage1_sm60_kernel<false, 2><<<grid_s1, 128, 0, s>>>(
++                        h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, t0, tc, h->d_max_lo, h->d_tile_hi);
++                else if (tc <= 4)
++                    vhead_stage1_sm60_kernel<false, 4><<<grid_s1, 128, 0, s>>>(
++                        h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, t0, tc, h->d_max_lo, h->d_tile_hi);
++                else
++                    vhead_stage1_sm60_kernel<false, 8><<<grid_s1, 128, 0, s>>>(
++                        h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, t0, tc, h->d_max_lo, h->d_tile_hi);
++            }
++        }
+     } else {
+-        if (ntiles == 1)
+-            vhead_stage1_tc_kernel<false, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
+-                                                                     h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
+-        else
+-            vhead_stage1_tc_kernel<false, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
+-                                                                     h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
++        const int ntiles = T <= 8 ? 1 : 2;
++        if (is_q6k) {
++            if (ntiles == 1)
++                vhead_stage1_tc_kernel<true, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
++                                                                        h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
++            else
++                vhead_stage1_tc_kernel<true, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
++                                                                        h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
++        } else {
++            if (ntiles == 1)
++                vhead_stage1_tc_kernel<false, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
++                                                                         h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
++            else
++                vhead_stage1_tc_kernel<false, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
++                                                                         h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
++        }
+     }
+ 
+     const dim3 grid_s2(32u, (unsigned) T);
+diff --git a/engine/src/prefill/gdn_chunk.cu b/engine/src/prefill/gdn_chunk.cu
+index cff7cb0..c85a525 100644
+--- a/engine/src/prefill/gdn_chunk.cu
++++ b/engine/src/prefill/gdn_chunk.cu
+@@ -116,6 +116,67 @@ __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__
+     }
+ }
+ 
++// Pascal GP100 (sm_60) K-tiled FP32 Gram kernel: 2 * CH * (64 + 1) * 4 = 33,280 B (32.5 KB <= 48 KB GP100 limit).
++// Exact same FP32 math as gdn_chunk_kkt_kernel without >48 KB dynamic shared memory opt-in.
++__global__ void __launch_bounds__(128) gdn_chunk_kkt_sm60_kernel(float* __restrict__ A, float* __restrict__ P,
++                                                                 const float* __restrict__ h,
++                                                                 const float* __restrict__ beta,
++                                                                 const float* __restrict__ gcum, int nchunks) {
++    constexpr int KT = 64;
++    constexpr int KP = KT + 1;
++    __shared__ float ks[CH * KP];
++    __shared__ float qs[CH * KP];
++    const int hh = blockIdx.y, ch = blockIdx.x, qh = hh % HK;
++    const int64_t base = (size_t) ch * CH;
++    const float* kh = h + base * C + (size_t) HK * S + (size_t) qh * S;
++    const float* qh_ = h + base * C + (size_t) qh * S;
++    float* Ap = A + ((size_t) ch * HV + hh) * CH * CH;
++    float* Pp = P + ((size_t) ch * HV + hh) * CH * CH;
++
++    for (int k0 = 0; k0 < S; k0 += KT) {
++        for (int i = threadIdx.x; i < CH * KT; i += blockDim.x) {
++            const int t = i / KT, j = i % KT;
++            ks[t * KP + j] = kh[(size_t) t * C + k0 + j];
++            qs[t * KP + j] = qh_[(size_t) t * C + k0 + j];
++        }
++        __syncthreads();
++        const bool last = (k0 + KT >= S);
++        for (int p = threadIdx.x; p < CH * CH; p += blockDim.x) {
++            const int t = p / CH, s = p % CH;
++            if (s > t) continue;
++            float pq = 0.0f, pq1 = 0.0f;
++#pragma unroll 4
++            for (int i = 0; i < KT; i += 2) {
++                pq = fmaf(qs[t * KP + i], ks[s * KP + i], pq);
++                pq1 = fmaf(qs[t * KP + i + 1], ks[s * KP + i + 1], pq1);
++            }
++            const float sum_pq = (k0 == 0 ? 0.0f : Pp[t * CH + s]) + (pq + pq1);
++            if (last) {
++                const float dec = expf(gcum[(base + t) * HV + hh] - gcum[(base + s) * HV + hh]);
++                Pp[t * CH + s] = sum_pq * dec;
++            } else {
++                Pp[t * CH + s] = sum_pq;
++            }
++            if (s < t) {
++                float pk = 0.0f, pk1 = 0.0f;
++#pragma unroll 4
++                for (int i = 0; i < KT; i += 2) {
++                    pk = fmaf(ks[t * KP + i], ks[s * KP + i], pk);
++                    pk1 = fmaf(ks[t * KP + i + 1], ks[s * KP + i + 1], pk1);
++                }
++                const float sum_pk = (k0 == 0 ? 0.0f : Ap[t * CH + s]) + (pk + pk1);
++                if (last) {
++                    const float dec = expf(gcum[(base + t) * HV + hh] - gcum[(base + s) * HV + hh]);
++                    Ap[t * CH + s] = sum_pk * dec * beta[(base + t) * HV + hh];
++                } else {
++                    Ap[t * CH + s] = sum_pk;
++                }
++            }
++        }
++        __syncthreads();
++    }
++}
++
+ // The chunk-serial scan: one CTA per (v head, 32-column slice), state in registers, all chunks in order.
+ // Per token: the two row-block reductions (k_t.W_in, q_t.W_in) give u_t and qW_t; the w==0 lane of each
+ // column solves its delta and writes o.  The A/P tiles are staged to shared memory at the top of each chunk:
+@@ -524,9 +585,15 @@ int gdn_chunk_cc() {
+ 
+ bool gdn_chunk_available() {
+ #if defined(__HIPCC__) || !defined(STRATA_EXPERIMENTAL_SM60)
+-    return false;  // the chunked path is compiled and dispatched only in the Volta experimental build
++    return false;  // the chunked path is compiled and dispatched only in the experimental sm60/sm70 build
+ #else
+-    return gdn_chunk_cc() == 70;
++    const int cc = gdn_chunk_cc();
++    if (cc == 70) return true;
++    if (cc == 60) {
++        const char* e = std::getenv("STRATA_GDN_CHUNK_SM60");
++        return e != nullptr && e[0] == '1';
++    }
++    return false;
+ #endif
+ }
+ 
+@@ -604,6 +671,10 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
+             gdn_chunk_wmma_kernel<<<dim3(NSE, HV), 128, WMMA_SMEM, cs>>>(
+                 state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+             check("wmma");
++        } else if (gdn_chunk_cc_of(dev) == 60) {
++            gdn_chunk_kkt_sm60_kernel<<<dim3((unsigned) nch, HV), 128, 0, cs>>>(
++                w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
++            check("kkt_sm60");
+         } else {
+             gdn_chunk_kkt_kernel<<<dim3((unsigned) nch, HV), 128, 2 * CH * (S + 1) * sizeof(float), cs>>>(
+                 w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index dabf28b..bbd02aa 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -3155,12 +3155,21 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
+     // measured-fast path on Volta; the chunked recurrence is opt-in (STRATA_GDN_CHUNK=1/2) - correct and
+     // measured, but slower than this on the V100 (bench/gdn_chunk_bench).  STRATA_GDN_REC_WARP=0 restores
+     // the old pipelined kernel bit-for-bit.
+-    // STRATA_GDN_REC_WARP (Volta only, opt-in): unset or 0 -> the pipelined kernel (the default; the chain split changes the
+-    // summation order, so it is not the default without a V100 check here), 2 -> the chain-split kernel (measured +6..9%, FP32-level), the
+-    // old pipelined kernel bit-for-bit is 0, 1 -> the sync-free bit-exact control.
++    // STRATA_GDN_REC_WARP (Volta & Pascal sm_60 opt-in): unset or 0 -> the pipelined kernel (the default);
++    // 2 -> the 4-accumulator chain-split kernel (FP32-level), 1 -> the sync-free bit-exact warp reduction.
+     const char* warp_v = std::getenv("STRATA_GDN_REC_WARP");
+     const int warp_env = warp_v && *warp_v ? std::atoi(warp_v) : 0;
+-    const bool warp_rec = !serial && !chunked && T > 0 && volta && warp_env != 0;
++    static const bool sm60_or_70 = [] {
++        int dev = 0, maj = 0, mnr = 0;
++        if (cudaGetDevice(&dev) != cudaSuccess ||
++            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
++            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
++            cudaGetLastError();
++            return false;
++        }
++        return (maj == 7 && mnr == 0) || (maj == 6 && mnr == 0);
++    }();
++    const bool warp_rec = !serial && !chunked && T > 0 && (volta || sm60_or_70) && warp_env != 0;
+     if (chunked && T >= 64) {
+         // the chunked prefix + the recurrence over the tail (< 64 tokens), then the out norm over all of T
+         const int64_t T64 = T - T % 64;
+diff --git a/engine/src/quant/x86/x86_dots.inc b/engine/src/quant/x86/x86_dots.inc
+index 328f67f..e76a9c5 100644
+--- a/engine/src/quant/x86/x86_dots.inc
++++ b/engine/src/quant/x86/x86_dots.inc
+@@ -1766,7 +1766,7 @@ void dot_iq1_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
+         __m256i sumi = _mm256_setzero_si256();
+         int sumi1 = 0;
+         for (int ib = 0; ib < QK_K/32; ib += 2) {
+-#ifdef __BMI2__
++#if defined(__BMI2__) || (defined(STRATA_MSVC_BMI2) && defined(__AVX2__))
+             const uint64_t packed_idx1 = _pdep_u64(*(const uint32_t *)qs, 0x00ff00ff00ff00ffULL) | _pdep_u64(qh[ib], 0x700070007000700ULL);
+             const uint64_t packed_idx2 = _pdep_u64(*(const uint32_t *)(qs + 4), 0x00ff00ff00ff00ffULL) | _pdep_u64(qh[ib + 1], 0x700070007000700ULL);
+             const uint16_t *idx1 = (const uint16_t *)(&packed_idx1);
+@@ -1900,7 +1900,7 @@ void dot_iq1_m_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
+         __m256i sumi1 = _mm256_setzero_si256();
+         __m256i sumi2 = _mm256_setzero_si256();
+         for (int ib = 0; ib < QK_K/32; ib += 2) {
+-#ifdef __BMI2__
++#if defined(__BMI2__) || (defined(STRATA_MSVC_BMI2) && defined(__AVX2__))
+             const uint64_t packed_idx1 = _pdep_u64(*(const uint32_t *)qs, 0x00ff00ff00ff00ffULL)
+                                        | _pdep_u64(*(const uint16_t*)(qh) & 0x7777, 0xf000f000f000f00ULL);
+             const uint64_t packed_idx2 = _pdep_u64(*(const uint32_t *)(qs + 4), 0x00ff00ff00ff00ffULL)
