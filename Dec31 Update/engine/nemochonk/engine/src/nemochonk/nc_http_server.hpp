@@ -1858,7 +1858,7 @@ document.getElementById('send').addEventListener('click',send);
         auto t_pp0 = std::chrono::steady_clock::now();
 
         auto forward_sliced = [&](const int* ids, int n, bool last_segment) -> bool {
-            const int SLICE = 512;
+            const int SLICE = std::max(512, eng.max_chunk());
             for (int off = 0; off < n; ) {
                 const int cur = std::min(SLICE, n - off);
                 const bool seg_last = last_segment && (off + cur == n);

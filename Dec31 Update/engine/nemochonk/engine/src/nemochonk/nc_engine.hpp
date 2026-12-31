@@ -774,6 +774,7 @@ public:
     void reset_stats() { stats_.reset(); }
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
+    int max_chunk() const { return opts_.max_chunk; }
 
 private:
     bool step_tree_greedy(int last_token, std::vector<int>& out_tokens, std::string& err);

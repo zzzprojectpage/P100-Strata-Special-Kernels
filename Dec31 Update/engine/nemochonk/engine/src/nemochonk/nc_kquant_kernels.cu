@@ -6716,8 +6716,11 @@ void nc_kquant_linear(cublasHandle_t handle,
                       cudaStream_t stream, size_t scratch_elems) {
     const int N = W.N, K = W.K;
     if (W.qtype == NcQuantType::F16) {
-        const size_t need_f16 = (size_t)M * ((size_t)K + (size_t)N);
-        if (M <= 8 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16)) {
+        const size_t per_m_f16 = (size_t)K + (size_t)N;
+        const int max_mt = (deq_scratch != nullptr && scratch_elems > 0)
+            ? (int)(scratch_elems / per_m_f16)
+            : M;
+        if (M <= 8 || deq_scratch == nullptr || max_mt < 16) {
             for (int m = 0; m < M; m += 6) {
                 int mc = (M - m < 6) ? (M - m) : 6;
                 launch_f16_gemv_vec<__nv_bfloat16>(
@@ -6725,28 +6728,39 @@ void nc_kquant_linear(cublasHandle_t handle,
             }
             return;
         }
-        __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
-        __half* c_f16 = a_f16 + (int64_t)M * K;
-        k_kq_bf16_to_f16<<<(int)(((int64_t)M * K + 1023) / 1024), 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
+        const int num_m = (M + max_mt - 1) / max_mt;
+        const int m_tile = std::min(M, (M + num_m - 1) / num_m);
         cublasSetStream(handle, stream);
         int dev = 0;
         cudaGetDevice(&dev);
-        if (nc_hgemm_sm60_enabled(dev)) {
-            const __half ha1 = __float2half(1.0f), hb0 = __float2half(0.0f);
-            cublasHgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &ha1,
-                        reinterpret_cast<const __half*>(W.raw), K, a_f16, K, &hb0, c_f16, N);
-        } else {
-            float alpha = 1.0f, beta = 0.0f;
-            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                         W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
-                         c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        const bool use_hgemm = nc_hgemm_sm60_enabled(dev);
+        const __half ha1 = __float2half(1.0f), hb0 = __float2half(0.0f);
+        const float alpha = 1.0f, beta = 0.0f;
+        for (int m0 = 0; m0 < M; m0 += m_tile) {
+            const int mt = (M - m0 < m_tile) ? (M - m0) : m_tile;
+            __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
+            __half* c_f16 = a_f16 + (int64_t)mt * K;
+            k_kq_bf16_to_f16<<<(int)(((int64_t)mt * K + 1023) / 1024), 256, 0, stream>>>(
+                A + (int64_t)m0 * K, a_f16, (int64_t)mt * K);
+            if (use_hgemm) {
+                cublasHgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, mt, K, &ha1,
+                            reinterpret_cast<const __half*>(W.raw), K, a_f16, K, &hb0, c_f16, N);
+            } else {
+                cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, mt, K, &alpha,
+                             W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
+                             c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            }
+            k_kq_f16_to_bf16<<<(int)(((int64_t)mt * N + 1023) / 1024), 256, 0, stream>>>(
+                c_f16, C + (int64_t)m0 * N, (int64_t)mt * N);
         }
-        k_kq_f16_to_bf16<<<(int)(((int64_t)M * N + 1023) / 1024), 256, 0, stream>>>(c_f16, C, (int64_t)M * N);
         return;
     }
     if (W.qtype == NcQuantType::F32) {
-        const size_t need_f32 = (size_t)2 * (size_t)M * ((size_t)K + (size_t)N);
-        if (M <= 8 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
+        const size_t per_m_f32 = (size_t)2 * ((size_t)K + (size_t)N);
+        const int max_mt = (deq_scratch != nullptr && scratch_elems > 0)
+            ? (int)(scratch_elems / per_m_f32)
+            : M;
+        if (M <= 8 || deq_scratch == nullptr || max_mt < 16) {
             for (int m = 0; m < M; m += 8) {
                 int mc = (M - m < 8) ? (M - m) : 8;
                 launch_f32_gemv_vec<__nv_bfloat16>(
@@ -6754,15 +6768,22 @@ void nc_kquant_linear(cublasHandle_t handle,
             }
             return;
         }
-        float* a_f32 = reinterpret_cast<float*>(deq_scratch);
-        float* c_f32 = a_f32 + (int64_t)M * K;
-        k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
-        float alpha = 1.0f, beta = 0.0f;
+        const int num_m = (M + max_mt - 1) / max_mt;
+        const int m_tile = std::min(M, (M + num_m - 1) / num_m);
         cublasSetStream(handle, stream);
-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
-                     W.raw, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
-                     c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        k_kq_f32_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f32, C, (int64_t)M * N);
+        const float alpha = 1.0f, beta = 0.0f;
+        for (int m0 = 0; m0 < M; m0 += m_tile) {
+            const int mt = (M - m0 < m_tile) ? (M - m0) : m_tile;
+            float* a_f32 = reinterpret_cast<float*>(deq_scratch);
+            float* c_f32 = a_f32 + (int64_t)mt * K;
+            k_kq_bf16_to_f32<<<((int64_t)mt * K + 255) / 256, 256, 0, stream>>>(
+                A + (int64_t)m0 * K, a_f32, (int64_t)mt * K);
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, mt, K, &alpha,
+                         W.raw, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                         c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            k_kq_f32_to_bf16<<<((int64_t)mt * N + 255) / 256, 256, 0, stream>>>(
+                c_f32, C + (int64_t)m0 * N, (int64_t)mt * N);
+        }
         return;
     }
 
@@ -6825,11 +6846,18 @@ void nc_kquant_linear(cublasHandle_t handle,
                     return;
                 }
             } else {
-                const int min_w_elems = 32 * K;
-                const int max_mt = (scratch_elems > (size_t)min_w_elems)
-                    ? (int)((scratch_elems - (size_t)min_w_elems) / ((size_t)K + 32u))
+                int target_nt = std::min(N, 1024);
+                while (target_nt > 32 &&
+                       (size_t)target_nt * (size_t)K + 64u * ((size_t)K + (size_t)target_nt) > scratch_elems) {
+                    target_nt >>= 1;
+                }
+                if (target_nt < 32) target_nt = std::min(N, 32);
+                const size_t min_w_elems = (size_t)target_nt * (size_t)K;
+                const int max_mt = (scratch_elems > min_w_elems)
+                    ? (int)((scratch_elems - min_w_elems) / ((size_t)K + (size_t)target_nt))
                     : 0;
-                const int m_tile = std::min(M, max_mt);
+                const int num_m = (max_mt > 0) ? ((M + max_mt - 1) / max_mt) : 0;
+                const int m_tile = (num_m > 0) ? std::min(M, (M + num_m - 1) / num_m) : 0;
                 if (m_tile > 0) {
                     for (int m0 = 0; m0 < M; m0 += m_tile) {
                         const int mt = (M - m0 < m_tile) ? (M - m0) : m_tile;
@@ -6963,26 +6991,33 @@ void nc_kquant_linear(cublasHandle_t handle,
                     if (ok) return;
                 }
             } else {
-                const int min_w_elems = 32 * K;
-                const int max_mt = (scratch_elems > (size_t)min_w_elems)
-                    ? (int)((scratch_elems - (size_t)min_w_elems) / ((size_t)K + 32u))
+                static const int row_cap_env = [] {
+                    const char* v = std::getenv("STRATA_NC_KQ_ROW_MAX_NT");
+                    int x = (v && *v) ? std::atoi(v) : 4864;
+                    return (x >= 1024 && x <= 8192) ? x : 4096;
+                }();
+                static const int row_align_env = [] {
+                    const char* v = std::getenv("STRATA_NC_KQ_ROW_ALIGN");
+                    int x = (v && *v) ? std::atoi(v) : 128;
+                    return (x >= 128) ? 128 : 32;
+                }();
+                const int floor_nt = std::min(N, row_align_env);
+                int target_nt = std::min(N, 1024);
+                while (target_nt > floor_nt &&
+                       (size_t)target_nt * (size_t)K + 64u * ((size_t)K + (size_t)target_nt) > scratch_elems) {
+                    target_nt = std::max(floor_nt, target_nt >> 1);
+                }
+                const size_t min_w_elems = (size_t)target_nt * (size_t)K;
+                const int max_mt = (scratch_elems > min_w_elems)
+                    ? (int)((scratch_elems - min_w_elems) / ((size_t)K + (size_t)target_nt))
                     : 0;
-                const int m_tile = std::min(M, max_mt);
+                const int num_m = (max_mt > 0) ? ((M + max_mt - 1) / max_mt) : 0;
+                const int m_tile = (num_m > 0) ? std::min(M, (M + num_m - 1) / num_m) : 0;
                 if (m_tile > 0) {
                     bool ok = true;
                     for (int m0 = 0; m0 < M && ok; m0 += m_tile) {
                         const int mt = (M - m0 < m_tile) ? (M - m0) : m_tile;
                         const size_t a_elems = (size_t)mt * (size_t)K;
-                        static const int row_cap_env = [] {
-                            const char* v = std::getenv("STRATA_NC_KQ_ROW_MAX_NT");
-                            int x = (v && *v) ? std::atoi(v) : 4864;
-                            return (x >= 1024 && x <= 8192) ? x : 4096;
-                        }();
-                        static const int row_align_env = [] {
-                            const char* v = std::getenv("STRATA_NC_KQ_ROW_ALIGN");
-                            int x = (v && *v) ? std::atoi(v) : 128;
-                            return (x >= 128) ? 128 : 32;
-                        }();
                         const int max_nt = std::min(std::min(N, row_cap_env),
                             (int)((scratch_elems - a_elems) / ((size_t)K + (size_t)mt)));
                         const int n_tile = choose_balanced_row_tile(N, max_nt, row_align_env);

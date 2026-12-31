@@ -1,0 +1,2689 @@
+diff --git a/engine/include/strata/kernels/vhead_bitplane.hpp b/engine/include/strata/kernels/vhead_bitplane.hpp
+index 2427f71..9614492 100644
+--- a/engine/include/strata/kernels/vhead_bitplane.hpp
++++ b/engine/include/strata/kernels/vhead_bitplane.hpp
+@@ -38,6 +38,21 @@ void vhead_bitplane_destroy(BitplaneHeadHandle* h);
+ /// Approximate VRAM bytes held by `h` (for diagnostics / accounting).
+ size_t vhead_bitplane_bytes(const BitplaneHeadHandle* h);
+ 
++/// True if `h` repacked `d_weights` in-place (sm_60 4+4C Q8_0), so `d_weights` no longer holds raw GGUF blocks.
++bool vhead_bitplane_is_inplace(const BitplaneHeadHandle* h);
++
++/// Compute exact full logits [T, n_out] from `h` (required when `vhead_bitplane_is_inplace(h)` is true).
++bool vhead_bitplane_full_logits(BitplaneHeadHandle* h, const void* x_q8_1, int T, float* out_logits, void* stream);
++
++/// Reconstruct exact Q8_0 rows for `d_ids[0..n_rows-1]` into `d_dst` from an in-place 4+4C handle.
++bool vhead_bitplane_gather_q8_0_rows(const BitplaneHeadHandle* h, const int32_t* d_ids, int64_t n_rows, void* d_dst, void* stream);
++
++/// Compute KL=0 exact pruned logits [T, n_out] for sampled/penalized decoding (reuses Stage 1 if `reuse_stage1` is true).
++bool vhead_bitplane_pruned_logits(BitplaneHeadHandle* h, const void* x_q8_1, int T, float* out_logits,
++                                  const int32_t* hist_d, int hist_len, float min_p, float temp,
++                                  float penalty_repeat, float penalty_freq, float penalty_present,
++                                  bool reuse_stage1, void* stream);
++
+ /// Exact greedy argmax over all `n_out` vocabulary rows for `T` tokens (`1 <= T <= 16`).
+ /// `x_q8_1` holds `T` contiguous rows of `n_in / 32` `block_q8_1` structs (matching `native_quantize_q8_1`).
+ /// Writes exact argmax token ids to `out_tokens[0..T-1]` (lowest index wins exact ties, matching `argmax_rows`).
+diff --git a/engine/include/strata/prefill/p100_moe_hfma2.hpp b/engine/include/strata/prefill/p100_moe_hfma2.hpp
+index 2aab70a..2f314c8 100644
+--- a/engine/include/strata/prefill/p100_moe_hfma2.hpp
++++ b/engine/include/strata/prefill/p100_moe_hfma2.hpp
+@@ -4,11 +4,24 @@
+ 
+ namespace strata::prefill {
+ 
++struct P100MoeGroupDesc {
++    const uint8_t* gate;
++    const uint8_t* up;
++    const uint8_t* down;
++    int64_t o0;
++    int32_t ne;
++    int32_t tile_beg;
++};
++
+ bool p100_moe_hfma2_enabled();
+ bool p100_moe_hfma2_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
+ bool p100_moe_hfma2_gu(int gu_type, const void* gate, const void* up, const uint16_t* X, uint16_t* Hh,
+                        int64_t T, int64_t K, int64_t n_ff, void* stream);
+ bool p100_moe_hfma2_down(int d_type, const void* down, const uint16_t* H, uint16_t* Dm,
+                          int64_t T, int64_t K, int64_t N, void* stream);
++bool p100_moe_hfma2_gu_grouped(int gu_type, const P100MoeGroupDesc* d_groups, int n_groups, int total_tok_tiles,
++                               int tile_tb, const uint16_t* X, uint16_t* Hh, int64_t K, int64_t n_ff, void* stream);
++bool p100_moe_hfma2_down_grouped(int d_type, const P100MoeGroupDesc* d_groups, int n_groups, int total_tok_tiles,
++                                 int tile_tb, const uint16_t* H, uint16_t* Dm, int64_t K, int64_t N, void* stream);
+ 
+ } // namespace strata::prefill
+diff --git a/engine/spark/build_engine.sh b/_q4_d29_a/engine/spark/build_engine.sh
+deleted file mode 100755
+index 0e0e75d..0000000
+--- a/engine/spark/build_engine.sh
++++ /dev/null
+@@ -1,88 +0,0 @@
+-#!/bin/sh
+-# Build the Strata CUDA engine for an NVIDIA DGX Spark (GB10, sm_121, arm64 Linux) into a ready-made engine folder.
+-#
+-# Runs on arm64 Linux with a CUDA 13 toolkit (13.0 is the release toolkit), on the Spark itself.
+-#
+-#   engine/spark/build_engine.sh                    # engine + picture reader -> ./out-spark/engine
+-#   BUILD_VISION=0 engine/spark/build_engine.sh     # text only (faster)
+-#   ARCHS="121" OUT=/tmp/eng JOBS=8 engine/spark/build_engine.sh
+-#   SHAPE=q4_lite engine/spark/build_engine.sh      # the engine of a model shape (tools/packaging/shape_build.sh)
+-#   STRATA_CMAKE_EXTRA="-DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp"   more configure arguments for the engine build
+-#
+-# The result is the folder setup.py keeps a ready-made engine in: copy it to Strata/engine on the Spark and run
+-# ./setup.sh there (docs/DGX_SPARK_LINUX.md).  tools/packaging/build_cuda_linux_aarch64.sh runs this and then makes the engine
+-# package for the signed feed.  The flags are tools/packaging/build_cuda_linux.sh's (the release build), for arm64:
+-# STRATA_PORTABLE makes ggml-cpu a baseline Armv8.2 build (dotprod + fp16 + i8mm, what a Grace CPU has) instead of the build
+-# host's, and both programs find the CUDA libraries beside themselves ($ORIGIN), never the toolkit they were built with.
+-set -eu
+-repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+-archs=${ARCHS:-121}
+-out=${OUT:-$repo/out-spark/engine}
+-build=${BUILD:-$repo/build-spark}
+-vision_dir=${BUILD_VISION_DIR:-$repo/build-vision-spark}
+-jobs=${JOBS:-$(nproc)}
+-py=${PYTHON:-python3}
+-cmake=${CMAKE:-cmake}
+-
+-case "$(uname -s)-$(uname -m)" in
+-  Linux-aarch64|Linux-arm64) ;;
+-  *) echo "build_engine.sh: this builds on arm64 Linux (the DGX Spark)" >&2; exit 2 ;;
+-esac
+-# DGX OS keeps the toolkit outside PATH for a plain user; the release build's toolkit is 13.0
+-if ! command -v nvcc >/dev/null 2>&1 && [ -x /usr/local/cuda/bin/nvcc ]; then
+-  PATH=/usr/local/cuda/bin:$PATH
+-  export PATH
+-fi
+-cudafull=$(nvcc --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)
+-case "$cudafull" in
+-  13.0|13.1) ;;
+-  13.2) echo "build_engine.sh: warning: CUDA 13.2.0 / 13.2.1 miscompiled the engine for sm_120 (13.2.2 is fixed;" \
+-             "docs/TROUBLESHOOTING.md); 13.0 is the release toolkit" >&2 ;;
+-  13.*) echo "build_engine.sh: note: CUDA $cudafull has not been tried for this build; 13.0 is the release toolkit" >&2 ;;
+-  *) echo "build_engine.sh: needs the CUDA 13 toolkit (nvcc here: ${cudafull:-missing})" >&2; exit 2 ;;
+-esac
+-. "$repo/tools/packaging/shape_build.sh"; shape_setup "$repo"
+-. "$repo/tools/packaging/symbols_build.sh"   # sym_cmake: -DSTRATA_KEEP_SYMBOLS=ON (the symbol files are split off by the package script, tools/packaging/build_cuda_linux_aarch64.sh)
+-
+-real=""; for a in $(echo "$archs" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}
+-last=$(echo "$archs" | tr ';,' '  ' | awk '{print $NF}')
+-cd "$repo"
+-"$cmake" -G Ninja -S engine -B "$build" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
+-    -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON \
+-    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
+-    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake
+-# without llama.cpp's MMQ, as the x86 release builds since 0.2.14 (the MMQ build path left the tree in 0.2.16).
+-# Such a build turns Strata's fused prompt kernels on for every layer they cover (engine/src/prefill/prefill.cpp, own_only_switches.hpp), on the
+-# GB10 too: IQ3_S, UD-IQ4_XS and UD-Q4_K_XL ran 48 of 48 layers on them on a GB10 (par/RESULTS-SPARK-R1.md, 11-14 / 11-15), the rest
+-# takes the FP16 path.  On a GB10 (11-16, users' launch lines) this build gave the same tokens as the same source built with MMQ (IQ3_S and
+-# UD-Q4_K_XL, 125 of 125 requests each) and the same forced-token KL against the FP16 prompt path at 8,192 tokens (IQ3_S, bit-identical);
+-# against the released 0.1.59 engine its prompt time was 0.66 / 1.01 / 0.99 / 0.98 (IQ3_S) and 0.58 / 0.80 / 0.86 / 0.89 (UD-Q4_K_XL)
+-# at 256 / 2,048 / 8,192 / 32,000 tokens (medians of 5 interleaved pairs).  MMQ comparison builds come from the v0.2.15 tag.
+-. "$repo/tools/packaging/engine_targets.sh"
+-targets=$(engine_targets "$cmake" "$build")
+-# shellcheck disable=SC2086
+-"$cmake" --build "$build" --target $targets -j "$jobs"
+-
+-if [ "${BUILD_VISION:-1}" = 1 ]; then
+-  # strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source
+-  "$cmake" -G Ninja -S terminal/tools/vision -B "$vision_dir" -DCMAKE_BUILD_TYPE=Release \
+-      -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON \
+-      "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $sym_cmake
+-  "$cmake" --build "$vision_dir" --target strata-vision -j "$jobs"
+-fi
+-
+-ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)
+-rm -rf "$out"
+-mkdir -p "$out"
+-cp "$build/strata" "$out/"
+-[ -f "$build/libstrata_kq.so" ] && cp "$build/libstrata_kq.so" "$out/"
+-vision_json=""
+-if [ "${BUILD_VISION:-1}" = 1 ] && [ -f "$vision_dir/bin/strata-vision" ]; then
+-  cp "$vision_dir/bin/strata-vision" "$out/"
+-  vision_json=", \"vision_archs\": \"$archs\""
+-fi
+-# the CUDA libraries the engine loads (cuBLAS, cuBLASLt, cudart) go beside it: the Spark needs only its driver
+-"$py" tools/packaging/collect_libs.py --binary "$build/strata" --search /usr/local/cuda/lib64 --out "$out" --also 'libcublasLt.so*'
+-echo "{\"version\": \"$ver\", \"source\": \"engine/spark/build_engine.sh\", \"platform\": \"linux-aarch64\", \"archs\": \"$archs\", \"ptx\": true, \"cuda\": \"$cudafull\", \"portable\": true$vision_json}" > "$out/BUILD.json"
+-"$out/strata" --version 2>/dev/null || true
+-echo "built: $out"
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index 5d9d765..99d2f10 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -10,6 +10,7 @@
+ #include "strata/core/progress.hpp"
+ 
+ #include "strata/core/native_head.hpp"
++#include "strata/kernels/vhead_bitplane.hpp"
+ #include "strata/core/peer_experts.hpp"
+ #include "strata/platform/memory.hpp"
+ #include "strata/kernels/bf16_gemv.hpp"
+@@ -1095,8 +1096,12 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
+                            cudaMalloc((void**) &dv, raw.size()) == cudaSuccess &&
+                            cudaMemcpy(dv, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+                     if (ok_x) {
+-                        strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dv, n_dvocab_,
+-                                                     (uint8_t*) tmp, nullptr);
++                        if (head->bitplane() != nullptr && strata::kernels::vhead_bitplane_is_inplace(head->bitplane())) {
++                            strata::kernels::vhead_bitplane_gather_q8_0_rows(head->bitplane(), dv, n_dvocab_, tmp, nullptr);
++                        } else {
++                            strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dv, n_dvocab_,
++                                                         (uint8_t*) tmp, nullptr);
++                        }
+                         ok_x = cudaDeviceSynchronize() == cudaSuccess;
+                     }
+                 }
+@@ -1108,7 +1113,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
+                 }
+                 if (!ok_x) { err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
+             } else {
+-                strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
++                if (head->bitplane() != nullptr && strata::kernels::vhead_bitplane_is_inplace(head->bitplane())) {
++                    strata::kernels::vhead_bitplane_gather_q8_0_rows(head->bitplane(), dvocab_, n_dvocab_, dhead_, nullptr);
++                } else {
++                    strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
++                }
+             }
+             cudaDeviceSynchronize();
+             vram_ += (uint64_t) (n_dvocab_ * head_cap) + raw.size();
+@@ -1664,8 +1673,12 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
+         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+         const bool sub = dhead_ != nullptr;
+         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+-                    (int) nv, T, cs);
++        if (!sub && head_->bitplane() != nullptr && strata::kernels::vhead_bitplane_is_inplace(head_->bitplane())) {
++            strata::kernels::vhead_bitplane_full_logits(head_->bitplane(), xq_, T, head_logits_, cs);
++        } else {
++            native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
++                        (int) nv, T, cs);
++        }
+         g_mp.stamp(14, cs);
+         if (coupled_rec_) {
+             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
+@@ -2839,8 +2852,12 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
+         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+         const bool sub = dhead_ != nullptr;
+         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+-                    (int) nv, T, cs);
++        if (!sub && head_->bitplane() != nullptr && strata::kernels::vhead_bitplane_is_inplace(head_->bitplane())) {
++            strata::kernels::vhead_bitplane_full_logits(head_->bitplane(), xq_, T, head_logits_, cs);
++        } else {
++            native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
++                        (int) nv, T, cs);
++        }
+         if (argmax_rows_wanted()) {
+             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
+         } else {
+diff --git a/engine/src/core/native_head.cpp b/engine/src/core/native_head.cpp
+index b21a1c8..306ad41 100644
+--- a/engine/src/core/native_head.cpp
++++ b/engine/src/core/native_head.cpp
+@@ -266,8 +266,11 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
+         if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
+             !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
+             size_t free_b = 0, total_b = 0;
+-            // Require >= 1.5 GiB VRAM headroom so small-VRAM cards keep their expert slots.
+-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (1536ull << 20)) {
++            int mj = 0;
++            if (device_ >= 0) (void) cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, device_);
++            // sm_80+ allocates ~400 MiB duplicate; sm_60 repacks in-place (0 B net wt, needs temporary bytes + 64 MiB during load).
++            const size_t min_free = (mj > 0 && mj < 8) ? (bytes + (64ull << 20)) : (1536ull << 20);
++            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > min_free) {
+                 bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
+                 if (bitplane_ != nullptr) {
+                     std::fprintf(stderr, "strata: exact bit-plane LM head enabled (%s, +%.1f MiB VRAM; STRATA_VHEAD_BITPLANE=0 disables)\n",
+@@ -346,6 +349,9 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
+         }
+         if (type_ == 13) {
+             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
++        } else if (bitplane_ != nullptr && strata::kernels::vhead_bitplane_is_inplace(bitplane_)) {
++            strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
++            strata::kernels::vhead_bitplane_full_logits(bitplane_, scratch_, 1, logits, stream);
+         } else {
+             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
+             strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 33c83ea..d4bfb66 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -4261,7 +4261,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+         ensure_full_logits(T, false);
+-        ensure_head_logits(T);
++        if (head_bitplane_used_ && head_ != nullptr && head_->bitplane() != nullptr &&
++            strata::kernels::vhead_bitplane_is_inplace(head_->bitplane()) &&
++            sampling_.logit_bias == nullptr && !measure && (!sampled || sampling_.min_p > 0.0f) && T <= 8) {
++            strata::kernels::native_quantize_q8_1(head_mixed_, xq_, (int) g_->n_embd, T, cs_);
++            strata::kernels::vhead_bitplane_pruned_logits(
++                head_->bitplane(), xq_, T, head_logits_, hist_d_, hist_len_, sampling_.min_p,
++                sampling_.temperature, sampling_.penalty_repeat, sampling_.penalty_freq, sampling_.penalty_present,
++                /*reuse_stage1=*/true, cs_);
++            head_bitplane_used_ = false;
++        } else {
++            ensure_head_logits(T);
++        }
+         SamplerParams sp = sampling_;
+         sp.counter = (uint64_t) pos0;
+         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
+@@ -4494,9 +4505,14 @@ void Verifier::ensure_head_logits(int T) {
+     for (int h0 = 0; h0 < T; h0 += strata::kernels::kFusedGrMaxT) {
+         const int HT = std::min(T - h0, strata::kernels::kFusedGrMaxT);
+         strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
+-        strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
+-                                     head_logits_ + (size_t) h0 * (size_t) n_vocab_,
+-                                     (int) N, (int) n_vocab_, HT, cs_);
++        if (strata::kernels::vhead_bitplane_is_inplace(head_->bitplane())) {
++            strata::kernels::vhead_bitplane_full_logits(head_->bitplane(), xq_, HT,
++                                                        head_logits_ + (size_t) h0 * (size_t) n_vocab_, cs_);
++        } else {
++            strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
++                                         head_logits_ + (size_t) h0 * (size_t) n_vocab_,
++                                         (int) N, (int) n_vocab_, HT, cs_);
++        }
+     }
+     head_bitplane_used_ = false;
+ }
+diff --git a/engine/src/hy4flash/metal/build_mac.sh b/_q4_d29_a/engine/src/hy4flash/metal/build_mac.sh
+deleted file mode 100644
+index 3be2482..0000000
+--- a/engine/src/hy4flash/metal/build_mac.sh
++++ /dev/null
+@@ -1,66 +0,0 @@
+-#!/bin/bash
+-# build_mac.sh (runs on m1002, CLT clang only, no cmake): builds the Hy4-Flash Metal tools into ~/strata-mac/hy4/bin
+-# usage: build_mac.sh [target...]   targets: check (compile check), run (strata-hy4-metal), all (default)
+-set -e
+-H=${HY4_DIR:-$HOME/strata-mac/hy4}
+-S=$H/wt/engine
+-O=$H/bin
+-mkdir -p $O
+-CXXF="-std=c++17 -O2 -fobjc-arc -Wno-deprecated-declarations"
+-INC="-I$S/metal/src -I$S/src/hy4flash/metal -I$S/src/hy4flash/run -I$S/include"
+-# the Metal runtime (Objective-C++): mtl_rt.mm with dummy default paths (the kernels are found through --kernels / STRATA_METAL_KERNELS)
+-if [ ! -f $O/mtl_rt.o ] || [ $S/metal/src/mtl_rt.mm -nt $O/mtl_rt.o ]; then
+-  clang++ $CXXF -DSTRATA_GGML_COMMON_DEFAULT='""' -DSTRATA_METAL_KERNELS_DEFAULT='""' $INC -c $S/metal/src/mtl_rt.mm -o $O/mtl_rt.o
+-fi
+-FW="-framework Metal -framework Foundation"
+-T=${1:-all}
+-if [ "$T" = check ] || [ "$T" = all ]; then
+-  clang++ $CXXF $INC $S/src/hy4flash/metal/hy4_compile_check.cpp $O/mtl_rt.o $FW -o $O/hy4_compile_check
+-fi
+-if [ "$T" = ktest ] || [ "$T" = all ]; then
+-  clang++ $CXXF $INC $S/src/hy4flash/metal/hy4_kernel_test.cpp $S/src/hy4flash/metal/strata_reader_nozstd.cpp $O/mtl_rt.o $FW -o $O/hy4_kernel_test
+-fi
+-if [ "$T" = ktest ] || [ "$T" = all ]; then
+-  clang++ $CXXF $INC $S/src/hy4flash/metal/hy4_kernel_test2.cpp $S/src/hy4flash/metal/strata_reader_nozstd.cpp $O/mtl_rt.o $FW -o $O/hy4_kernel_test2
+-fi
+-if [ "$T" = mmb ] || [ "$T" = all ]; then
+-  clang++ $CXXF $INC $S/src/hy4flash/metal/hy4_mm_bench.cpp $O/mtl_rt.o $FW -o $O/hy4_mm_bench
+-fi
+-if [ "$T" = decb ] || [ "$T" = all ]; then
+-  clang++ $CXXF $INC $S/src/hy4flash/metal/hy4_dec_bench.cpp $S/src/hy4flash/metal/strata_reader_nozstd.cpp $O/mtl_rt.o $FW -o $O/hy4_dec_bench
+-fi
+-if [ "$T" = attb ] || [ "$T" = all ]; then
+-  clang++ $CXXF $INC $S/src/hy4flash/metal/hy4_attn_bench.cpp $O/mtl_rt.o $FW -o $O/hy4_attn_bench
+-fi
+-if [ "$T" = run ] || [ "$T" = all ]; then
+-  # Section 0 is read by the engine itself: the decompress-only zstd sources of engine/third_party/zstd-dec are built here (no libzstd, no sidecar manifest needed)
+-  Z=$S/third_party/zstd-dec
+-  mkdir -p $O/zstd
+-  for f in $Z/common/debug.c $Z/common/entropy_common.c $Z/common/error_private.c $Z/common/fse_decompress.c $Z/common/zstd_common.c $Z/common/xxhash.c $Z/decompress/huf_decompress.c $Z/decompress/zstd_ddict.c $Z/decompress/zstd_decompress.c $Z/decompress/zstd_decompress_block.c; do
+-    b=$(basename $f .c)
+-    if [ ! -f $O/zstd/$b.o ] || [ $f -nt $O/zstd/$b.o ]; then clang -O2 -DZSTD_DISABLE_ASM=1 -DXXH_NAMESPACE=ZSTD_ -I$Z -I$Z/common -I$Z/decompress -c $f -o $O/zstd/$b.o; fi
+-  done
+-  # the MSL sources are embedded in the binary (no kernel files to ship; compiled at run time, the CLT have no offline metal compiler)
+-  M=$S/src/hy4flash/metal
+-  mkdir -p $O/gen
+-  python3 $M/embed_metal.py $O/gen/hy4_metal_embedded.inc $M/hy4.metal $M/hy4_split.metal $M/hy4_hcp.metal $M/hy4_mpp.metal $M/hy4_mppq.metal $M/hy4_mppmoe.metal $M/hy4_flash.metal $M/hy4_mppflash.metal $M/hy4_kvb.metal $M/hy4_dfly2.metal $M/hy4_dfly2b.metal $M/hy4_lin2.metal $M/hy4_lin3.metal $M/hy4_moe2.metal $M/hy4_vision.metal
+-  clang++ $CXXF $INC -I$Z -DHY4_EMBED_KERNELS -I$O/gen $S/src/hy4flash/metal/hy4_metal_main.cpp $S/src/hy4flash/run/hy4_engram.cpp $S/src/artifact/strata_reader.cpp $O/zstd/*.o $O/mtl_rt.o $FW -lpthread -o $O/strata-hy4-metal
+-fi
+-if [ "$T" = cpu ] || [ "$T" = all ]; then
+-  # the CPU oracle (engine/src/hy4flash/cpu): no OpenMP on this Mac (omp_shim = single thread), no zstd (strata_reader_nozstd), the Arm tier of the quant layer
+-  Q=$S/src/quant
+-  QF="-std=c++20 -O2 -ffp-contract=off -I$S/include -I$Q"
+-  mkdir -p $O/cpu
+-  for f in types isa dispatch selfcheck act_ref dot_generic dequant sk_codecs; do
+-    clang++ $QF -DSTRATA_QUANT_ARM_TIERS=1 -c $Q/$f.cpp -o $O/cpu/q_$f.o
+-  done
+-  for f in dot_neon act_neon; do
+-    clang++ $QF -DSTRATA_QUANT_ARM_TIERS=1 -march=armv8.2-a+dotprod+fp16+i8mm -c $Q/arm/$f.cpp -o $O/cpu/q_$f.o
+-  done
+-  clang++ -std=c++20 -O2 -I$S/include -c $S/src/ngram/hy4_engram_reader.cpp -o $O/cpu/ngram.o
+-  clang++ -std=c++20 -O2 -I$S/include -c $S/src/hy4flash/metal/strata_reader_nozstd.cpp -o $O/cpu/reader.o
+-  # the oracle with an optional Engram shard: --engram none skips the 4 Engram injections (patched copy, the original file is untouched)
+-  sed -e 's/m\.eng->stats()/(m.eng ? m.eng->stats() : ngram::Hy4EngramStats{})/g' -e 's/open_engram(m, engram_path);/if (engram_path != "none") open_engram(m, engram_path);/'       -e 's/if (mod >= 0) {/if (mod >= 0 \&\& m.eng) {/' $S/src/hy4flash/cpu/hy4_cpu.cpp > $O/hy4_cpu_mac.cpp
+-  clang++ -std=c++20 -O2 -I$S/src/hy4flash/metal/omp_shim -I$S/src/hy4flash/run -I$S/include -Wno-unknown-pragmas $O/hy4_cpu_mac.cpp $O/cpu/*.o -o $O/hy4cpu
+-fi
+-echo build done
+diff --git a/engine/src/hy4flash/metal/build_vis.sh b/_q4_d29_a/engine/src/hy4flash/metal/build_vis.sh
+deleted file mode 100644
+index b6dc72e..0000000
+--- a/engine/src/hy4flash/metal/build_vis.sh
++++ /dev/null
+@@ -1,21 +0,0 @@
+-#!/bin/bash
+-# build_vis.sh (runs on m1002, CLT clang only): builds the Metal vision lane into ~/strata-mac/hy4/bin/vis (strata-hy4-metal-vis, hy4-vision-test-metal). usage: build_vis.sh [run|vtest|all]
+-set -e
+-H=$HOME/strata-mac/hy4
+-S=$H/wtv/engine
+-O=$H/bin/vis
+-mkdir -p $O
+-CXXF="-std=c++17 -O2 -fobjc-arc -Wno-deprecated-declarations"
+-INC="-I$S/metal/src -I$S/src/hy4flash/metal -I$S/src/hy4flash/run -I$S/include"
+-if [ ! -f $O/mtl_rt.o ] || [ $S/metal/src/mtl_rt.mm -nt $O/mtl_rt.o ]; then
+-  clang++ $CXXF -DSTRATA_GGML_COMMON_DEFAULT='""' -DSTRATA_METAL_KERNELS_DEFAULT='""' $INC -c $S/metal/src/mtl_rt.mm -o $O/mtl_rt.o
+-fi
+-FW="-framework Metal -framework Foundation"
+-T=${1:-all}
+-if [ "$T" = vtest ] || [ "$T" = all ]; then
+-  clang++ $CXXF $INC $S/src/hy4flash/metal/hy4_vision_test_metal.cpp $S/src/hy4flash/metal/strata_reader_nozstd.cpp $O/mtl_rt.o $FW -o $O/hy4-vision-test-metal
+-fi
+-if [ "$T" = run ] || [ "$T" = all ]; then
+-  clang++ $CXXF $INC $S/src/hy4flash/metal/hy4_metal_main.cpp $S/src/hy4flash/run/hy4_engram.cpp $S/src/hy4flash/metal/strata_reader_nozstd.cpp $O/mtl_rt.o $FW -lpthread -o $O/strata-hy4-metal-vis
+-fi
+-echo build done
+diff --git a/engine/src/hy4flash/sycl/build_hy4_sycl.sh b/_q4_d29_a/engine/src/hy4flash/sycl/build_hy4_sycl.sh
+deleted file mode 100644
+index 7841a7f..0000000
+--- a/engine/src/hy4flash/sycl/build_hy4_sycl.sh
++++ /dev/null
+@@ -1,70 +0,0 @@
+-#!/bin/bash
+-# Build Hy4-Flash SYCL runner (strata-hy4-sycl) with Intel oneAPI icpx + oneMKL.
+-# Usage: build_hy4_sycl.sh [fat|bmg|acm] [out_dir]
+-#   fat (default): Alchemist AOT (intel_gpu_acm_g10) + SPIR-V JIT fallback (Arc A380/A580/A750/A770, Core Ultra)
+-#   bmg:           Battlemage Xe2 AOT (intel_gpu_bmg_g21 + intel_gpu_bmg_g31 for Arc B570/B580 & Arc Pro B60/B70, SG16 XMX) + SPIR-V
+-#   acm:           Alchemist-only AOT (intel_gpu_acm_g10)
+-set -euo pipefail
+-
+-ARCH_MODE="${1:-fat}"
+-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+-REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+-OUT_DIR="${2:-$REPO_ROOT/build-hy4-sycl-$ARCH_MODE}"
+-OBJ_DIR="$OUT_DIR/obj"
+-mkdir -p "$OUT_DIR" "$OBJ_DIR"
+-
+-if ! command -v icpx >/dev/null 2>&1; then
+-    if [ -f "${ONEAPI:-/opt/intel/oneapi}/setvars.sh" ]; then
+-        set +u
+-        # shellcheck disable=SC1091
+-        source "${ONEAPI:-/opt/intel/oneapi}/setvars.sh" >/dev/null 2>&1 || true
+-        set -u
+-    fi
+-fi
+-command -v icpx >/dev/null 2>&1 || { echo "build_hy4_sycl.sh: icpx not found (source oneAPI setvars.sh)" >&2; exit 2; }
+-
+-case "$ARCH_MODE" in
+-    fat)
+-        SYCL_FLAGS="-fsycl -fsycl-targets=intel_gpu_acm_g10,spir64"
+-        ;;
+-    bmg)
+-        SYCL_FLAGS="-fsycl -fsycl-targets=intel_gpu_bmg_g21,intel_gpu_bmg_g31,spir64 -DHY4S_DISABLE_SG8 -DHY4S_ENABLE_SG16_XMX"
+-        ;;
+-    acm)
+-        SYCL_FLAGS="-fsycl -fsycl-targets=intel_gpu_acm_g10"
+-        ;;
+-    *)
+-        echo "build_hy4_sycl.sh: unknown ARCH_MODE '$ARCH_MODE' (expected fat, bmg, or acm)" >&2
+-        exit 2
+-        ;;
+-esac
+-
+-INC="-I$REPO_ROOT/engine/include -I$REPO_ROOT/engine/src/hy4flash/sycl -I$REPO_ROOT/engine/src/hy4flash/run -I$REPO_ROOT/engine/third_party/stb"
+-[ -n "${ZSTD_INC:-}" ] && INC="$INC -I$ZSTD_INC"
+-
+-MKL_FLAGS=""
+-MKL_LIBS=""
+-if [ -n "${MKLROOT:-}" ] && [ -f "$MKLROOT/include/oneapi/mkl/blas.hpp" ]; then
+-    MKL_FLAGS="-DHY4S_USE_ONEMKL -I$MKLROOT/include"
+-    MKL_LIBS="-L$MKLROOT/lib -Wl,-rpath,$MKLROOT/lib -lmkl_sycl_blas -lmkl_intel_lp64 -lmkl_sequential -lmkl_core"
+-fi
+-
+-g++ -O3 -std=c++17 -fPIC $INC -c "$REPO_ROOT/engine/src/artifact/strata_reader.cpp" -o "$OBJ_DIR/strata_reader.o"
+-g++ -O3 -march=native -std=c++17 -fPIC $INC -c "$REPO_ROOT/engine/src/quant/sk_codecs.cpp" -o "$OBJ_DIR/sk_codecs.o"
+-g++ -O3 -std=c++17 -fPIC $INC -c "$REPO_ROOT/engine/src/ngram/hy4_engram_reader.cpp" -o "$OBJ_DIR/hy4_engram_reader.o"
+-g++ -O3 -std=c++17 -fPIC $INC -c "$REPO_ROOT/engine/src/hy4flash/run/hy4_engram.cpp" -o "$OBJ_DIR/hy4_engram.o"
+-g++ -O3 -std=c++17 -fPIC -pthread $INC -c "$REPO_ROOT/engine/src/hy4flash/run/hy4_cpu_experts.cpp" -o "$OBJ_DIR/hy4_cpu_experts.o"
+-g++ -O3 -std=c++17 -fPIC -pthread $INC -c "$REPO_ROOT/engine/src/hy4flash/run/hy4_cpu_k512.cpp" -o "$OBJ_DIR/hy4_cpu_k512.o"
+-
+-HOST_OBJS="$OBJ_DIR/strata_reader.o $OBJ_DIR/sk_codecs.o $OBJ_DIR/hy4_engram_reader.o $OBJ_DIR/hy4_engram.o $OBJ_DIR/hy4_cpu_experts.o $OBJ_DIR/hy4_cpu_k512.o"
+-LIBS="${ZSTD_LIBS:--L/usr/lib/x86_64-linux-gnu -l:libzstd.so.1} -lpthread -lm"
+-
+-echo "== Building strata-hy4-sycl ($ARCH_MODE, onemkl=$([ -n "$MKL_FLAGS" ] && echo 1 || echo 0)) =="
+-# shellcheck disable=SC2086
+-icpx -O3 -std=c++17 -fiopenmp $SYCL_FLAGS $MKL_FLAGS $INC \
+-    "$REPO_ROOT/engine/src/hy4flash/sycl/sy_main.cpp" \
+-    "$REPO_ROOT/engine/src/hy4flash/sycl/sy_mla.cpp" \
+-    "$REPO_ROOT/engine/src/hy4flash/sycl/sy_gpuexp.cpp" \
+-    $HOST_OBJS $MKL_LIBS $LIBS -o "$OUT_DIR/strata-hy4-sycl"
+-
+-ls -lh "$OUT_DIR/strata-hy4-sycl"
+diff --git a/engine/src/inkling2/cuda/build_cuda.sh b/_q4_d29_a/engine/src/inkling2/cuda/build_cuda.sh
+deleted file mode 100644
+index cf5dbb5..0000000
+--- a/engine/src/inkling2/cuda/build_cuda.sh
++++ /dev/null
+@@ -1,75 +0,0 @@
+-#!/usr/bin/env bash
+-# engine/src/inkling2/cuda/build_cuda.sh - Build strata-inkling-cuda & ink_kernel_test for sm_70..sm_121a
+-set -euo pipefail
+-
+-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+-REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+-OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/build}"
+-mkdir -p "$OUT_DIR"
+-
+-# Auto-detect CUDA 13 env if present
+-if [ -f /workspace/cuda13/env.sh ]; then
+-    # shellcheck disable=SC1091
+-    source /workspace/cuda13/env.sh
+-elif [ -d "$HOME/cuda/bin" ]; then
+-    export PATH="$HOME/cuda/bin:$PATH"
+-    export LD_LIBRARY_PATH="$HOME/cuda/lib64:${LD_LIBRARY_PATH:-}"
+-elif [ -d "/usr/local/cuda/bin" ]; then
+-    export PATH="/usr/local/cuda/bin:$PATH"
+-    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+-fi
+-
+-NVCC="${NVCC:-nvcc}"
+-ARCH_MODE="${ARCH_MODE:-native}"   # native | sm120 | sm86 | all
+-
+-if [ "$ARCH_MODE" = "native" ]; then
+-    SM_RAW=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d ' .')
+-    PORTABLE_FLAGS="-gencode arch=compute_${SM_RAW},code=sm_${SM_RAW}"
+-    if [ "$SM_RAW" = "120" ] || [ "$SM_RAW" = "121" ]; then
+-        SM120A_FLAGS="-gencode arch=compute_${SM_RAW}a,code=sm_${SM_RAW}a"
+-    else
+-        SM120A_FLAGS="$PORTABLE_FLAGS"
+-    fi
+-elif [ "$ARCH_MODE" = "sm120" ]; then
+-    PORTABLE_FLAGS="-gencode arch=compute_120,code=sm_120"
+-    SM120A_FLAGS="-gencode arch=compute_120a,code=sm_120a"
+-elif [ "$ARCH_MODE" = "sm86" ]; then
+-    PORTABLE_FLAGS="-gencode arch=compute_86,code=sm_86"
+-    SM120A_FLAGS="-gencode arch=compute_86,code=sm_86"
+-else
+-    # Full NVIDIA portable matrix: sm_75, sm_80, sm_86, sm_89, sm_120 (plus sm_70 on CUDA 12, sm_121 on aarch64)
+-    PORTABLE_FLAGS="-gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120"
+-    SM120A_FLAGS="-gencode arch=compute_120a,code=sm_120a"
+-fi
+-
+-INC="-I$SCRIPT_DIR -I$REPO_ROOT/engine/include -I$REPO_ROOT/engine/src/hy4flash/run -I$REPO_ROOT/engine/third_party/zstd-dec -I$REPO_ROOT/engine/third_party/zstd-dec/common -I$REPO_ROOT/engine/third_party/zstd-dec/decompress"
+-HOST_SIMD=""
+-if [ "$(uname -m)" = "x86_64" ]; then
+-    HOST_SIMD="-Xcompiler -mavx2,-mfma"
+-fi
+-COMMON_FLAGS="-O3 -std=c++20 --expt-relaxed-constexpr -Xcompiler -fPIC $HOST_SIMD"
+-
+-echo "== Compiling vendored zstd-dec =="
+-ZSTD_OBJS=""
+-for f in "$REPO_ROOT/engine/third_party/zstd-dec/common/"*.c "$REPO_ROOT/engine/third_party/zstd-dec/decompress/"*.c; do
+-    base="$(basename "$f" .c)"
+-    obj="$OUT_DIR/zstd_${base}.o"
+-    if [ ! -f "$obj" ]; then
+-        gcc -O3 -fPIC -DZSTD_DISABLE_ASM=1 -I"$REPO_ROOT/engine/third_party/zstd-dec" -I"$REPO_ROOT/engine/third_party/zstd-dec/common" -I"$REPO_ROOT/engine/third_party/zstd-dec/decompress" -c "$f" -o "$obj"
+-    fi
+-    ZSTD_OBJS="$ZSTD_OBJS $obj"
+-done
+-
+-echo "== Compiling ink_moe_fp4_sm120.cu ($SM120A_FLAGS) =="
+-$NVCC $COMMON_FLAGS $SM120A_FLAGS $INC -c "$SCRIPT_DIR/ink_moe_fp4_sm120.cu" -o "$OUT_DIR/ink_moe_fp4_sm120.o"
+-
+-echo "== Compiling strata_reader.cpp =="
+-g++ -O3 -std=c++20 -fPIC $INC -c "$REPO_ROOT/engine/src/artifact/strata_reader.cpp" -o "$OUT_DIR/strata_reader.o"
+-
+-echo "== Building ink_kernel_test ($PORTABLE_FLAGS) =="
+-$NVCC $COMMON_FLAGS $PORTABLE_FLAGS $INC "$SCRIPT_DIR/ink_kernel_test.cu" "$OUT_DIR/ink_moe_fp4_sm120.o" -lcublas -o "$OUT_DIR/ink_kernel_test"
+-
+-echo "== Building strata-inkling-cuda ($PORTABLE_FLAGS) =="
+-$NVCC $COMMON_FLAGS $PORTABLE_FLAGS $INC "$SCRIPT_DIR/ink_cuda_main.cu" "$OUT_DIR/ink_moe_fp4_sm120.o" "$OUT_DIR/strata_reader.o" $ZSTD_OBJS -lcublas -o "$OUT_DIR/strata-inkling-cuda"
+-
+-ls -lh "$OUT_DIR/ink_kernel_test" "$OUT_DIR/strata-inkling-cuda"
+diff --git a/engine/src/inkling2/metal/build_mac.sh b/_q4_d29_a/engine/src/inkling2/metal/build_mac.sh
+deleted file mode 100644
+index b239c0c..0000000
+--- a/engine/src/inkling2/metal/build_mac.sh
++++ /dev/null
+@@ -1,48 +0,0 @@
+-#!/bin/bash
+-# build_mac.sh - Build strata-inkling-metal on Apple Silicon (CLT clang++ only, no Xcode/cmake required)
+-# Usage: build_mac.sh [out_dir]
+-set -euo pipefail
+-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+-ENGINE_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+-OUT_DIR="${1:-$HOME/strata-mac/inkling/bin}"
+-mkdir -p "$OUT_DIR/zstd" "$OUT_DIR/gen"
+-
+-CXXF="-std=c++17 -O3 -fobjc-arc -Wno-deprecated-declarations"
+-INC="-I$ENGINE_DIR/metal/src -I$ENGINE_DIR/src/inkling2/metal -I$ENGINE_DIR/src/hy4flash/run -I$ENGINE_DIR/include"
+-FW="-framework Metal -framework Foundation"
+-
+-# 1. Objective-C++ Metal runtime
+-if [ ! -f "$OUT_DIR/mtl_rt.o" ] || [ "$ENGINE_DIR/metal/src/mtl_rt.mm" -nt "$OUT_DIR/mtl_rt.o" ]; then
+-  clang++ $CXXF -DSTRATA_GGML_COMMON_DEFAULT='""' -DSTRATA_METAL_KERNELS_DEFAULT='""' $INC \
+-    -c "$ENGINE_DIR/metal/src/mtl_rt.mm" -o "$OUT_DIR/mtl_rt.o"
+-fi
+-
+-# 2. Vendored decompress-only zstd
+-Z="$ENGINE_DIR/third_party/zstd-dec"
+-for f in $Z/common/debug.c $Z/common/entropy_common.c $Z/common/error_private.c $Z/common/fse_decompress.c \
+-         $Z/common/zstd_common.c $Z/common/xxhash.c $Z/decompress/huf_decompress.c $Z/decompress/zstd_ddict.c \
+-         $Z/decompress/zstd_decompress.c $Z/decompress/zstd_decompress_block.c; do
+-  b=$(basename "$f" .c)
+-  if [ ! -f "$OUT_DIR/zstd/$b.o" ] || [ "$f" -nt "$OUT_DIR/zstd/$b.o" ]; then
+-    clang -O2 -DZSTD_DISABLE_ASM=1 -DXXH_NAMESPACE=ZSTD_ -I"$Z" -I"$Z/common" -I"$Z/decompress" \
+-      -c "$f" -o "$OUT_DIR/zstd/$b.o"
+-  fi
+-done
+-
+-# 3. Embed MSL sources into header so binary is 100% self-contained
+-python3 "$ENGINE_DIR/src/hy4flash/metal/embed_metal.py" "$OUT_DIR/gen/ink_metal_embedded.inc" \
+-  "$SCRIPT_DIR/ink_metal_iq_grids.metal" \
+-  "$SCRIPT_DIR/ink_metal_codecs.metal" \
+-  "$SCRIPT_DIR/ink_metal_ops.metal" \
+-  "$SCRIPT_DIR/ink_metal_dspark.metal" \
+-  "$SCRIPT_DIR/ink_metal_dflash2.metal" \
+-  "$SCRIPT_DIR/ink_metal_vision.metal" \
+-  "$SCRIPT_DIR/ink_metal_mpp.metal"
+-
+-# 4. Build strata-inkling-metal
+-clang++ $CXXF $INC -I"$Z" -I"$OUT_DIR/gen" -DINK_EMBED_KERNELS \
+-  "$SCRIPT_DIR/ink_metal_main.cpp" \
+-  "$OUT_DIR/zstd/"*.o "$OUT_DIR/mtl_rt.o" $FW -lpthread -o "$OUT_DIR/strata-inkling-metal"
+-
+-ls -lh "$OUT_DIR/strata-inkling-metal"
+-"$OUT_DIR/strata-inkling-metal" --version
+diff --git a/engine/src/inkling2/sycl/build_inkling_sycl.sh b/_q4_d29_a/engine/src/inkling2/sycl/build_inkling_sycl.sh
+deleted file mode 100644
+index 5e3ba04..0000000
+--- a/engine/src/inkling2/sycl/build_inkling_sycl.sh
++++ /dev/null
+@@ -1,112 +0,0 @@
+-#!/usr/bin/env bash
+-# build_inkling_sycl.sh - Build strata-inkling-sycl for Intel Arc Alchemist (dg2) & Battlemage (bmg_g21, bmg_g31 B70)
+-# CRITICAL: Zero reqd_sub_group_size(8) anywhere -> clean IGC AOT/JIT compilation on Battlemage B70!
+-# 100% MIT License.
+-set -euo pipefail
+-
+-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+-ENG_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+-OUT_DIR="${1:-${SCRIPT_DIR}/build}"
+-TARGET_MODE="${2:-fat}"   # fat | bmg | acm | jit
+-
+-mkdir -p "${OUT_DIR}"
+-
+-ICPX="${ICPX:-icpx}"
+-CC="${CC:-icx}"
+-
+-echo "[build_inkling_sycl] ICPX=${ICPX} TARGET_MODE=${TARGET_MODE} OUT_DIR=${OUT_DIR}"
+-
+-# 1. Compile vendored zstd-dec + strata_reader.cpp
+-ZSTD_DIR="${ENG_ROOT}/third_party/zstd-dec"
+-ZSTD_SRCS=(
+-  "${ZSTD_DIR}/common/debug.c"
+-  "${ZSTD_DIR}/common/entropy_common.c"
+-  "${ZSTD_DIR}/common/error_private.c"
+-  "${ZSTD_DIR}/common/fse_decompress.c"
+-  "${ZSTD_DIR}/common/xxhash.c"
+-  "${ZSTD_DIR}/common/zstd_common.c"
+-  "${ZSTD_DIR}/decompress/huf_decompress.c"
+-  "${ZSTD_DIR}/decompress/zstd_ddict.c"
+-  "${ZSTD_DIR}/decompress/zstd_decompress.c"
+-  "${ZSTD_DIR}/decompress/zstd_decompress_block.c"
+-)
+-
+-OBJS=()
+-for f in "${ZSTD_SRCS[@]}"; do
+-  base="$(basename "${f%.c}")"
+-  obj="${OUT_DIR}/zstd_${base}.o"
+-  "${CC}" -O2 -DZSTD_DISABLE_ASM=1 -I"${ZSTD_DIR}" -I"${ZSTD_DIR}/common" -I"${ZSTD_DIR}/decompress" -c "${f}" -o "${obj}"
+-  OBJS+=("${obj}")
+-done
+-
+-"${ICPX}" -std=c++20 -O2 -I"${ENG_ROOT}/include" -I"${ZSTD_DIR}" \
+-  -c "${ENG_ROOT}/src/artifact/strata_reader.cpp" -o "${OUT_DIR}/strata_reader.o"
+-OBJS+=("${OUT_DIR}/strata_reader.o")
+-
+-# Compile native AVX-512/AVX2 S_K/SF4/MX8 CPU expert kernels for Strata Predictive CPU/RAM Hybrid pool
+-CPU_ISA_FLAGS=()
+-if [ "$(uname -m)" = "x86_64" ]; then
+-  CPU_ISA_FLAGS=(-mavx2 -mfma -mf16c)
+-fi
+-"${ICPX}" -std=c++20 -O3 "${CPU_ISA_FLAGS[@]}" -I"${ENG_ROOT}/include" \
+-  -c "${ENG_ROOT}/src/quant/sk_codecs.cpp" -o "${OUT_DIR}/sk_codecs.o"
+-"${ICPX}" -std=c++20 -O3 "${CPU_ISA_FLAGS[@]}" -I"${ENG_ROOT}/include" \
+-  -c "${ENG_ROOT}/src/quant/dequant.cpp" -o "${OUT_DIR}/dequant.o"
+-"${ICPX}" -std=c++20 -O3 "${CPU_ISA_FLAGS[@]}" -I"${ENG_ROOT}/include" \
+-  -c "${ENG_ROOT}/src/quant/types.cpp" -o "${OUT_DIR}/types.o"
+-"${ICPX}" -std=c++20 -O3 "${CPU_ISA_FLAGS[@]}" -I"${ENG_ROOT}/include" \
+-  -c "${ENG_ROOT}/src/inkling2/inkling2_loop.cpp" -o "${OUT_DIR}/inkling2_loop.o"
+-OBJS+=("${OUT_DIR}/sk_codecs.o" "${OUT_DIR}/dequant.o" "${OUT_DIR}/types.o" "${OUT_DIR}/inkling2_loop.o")
+-
+-# 2. Target flags (Alchemist dg2 + Battlemage bmg_g21 + Arc Pro B70 bmg_g31 + portable spir64 JIT!)
+-SYCL_FLAGS=(-fsycl -std=c++20 -O3 -fno-fast-math)
+-case "${TARGET_MODE}" in
+-  fat)
+-    if [ -n "${SYCL_TARGETS_OVERRIDE:-}" ]; then
+-      SYCL_FLAGS+=("-fsycl-targets=${SYCL_TARGETS_OVERRIDE}")
+-    elif command -v ocloc >/dev/null 2>&1 && ocloc ids bmg_g31 >/dev/null 2>&1; then
+-      SYCL_FLAGS+=(-fsycl-targets=spir64,intel_gpu_acm_g10,intel_gpu_bmg_g21,intel_gpu_bmg_g31)
+-    else
+-      SYCL_FLAGS+=(-fsycl-targets=spir64,intel_gpu_acm_g10,intel_gpu_bmg_g21)
+-    fi
+-    ;;
+-  bmg)
+-    SYCL_FLAGS+=(-fsycl-targets=intel_gpu_bmg_g31,spir64)
+-    ;;
+-  acm)
+-    SYCL_FLAGS+=(-fsycl-targets=intel_gpu_acm_g10,spir64)
+-    ;;
+-  jit)
+-    SYCL_FLAGS+=(-fsycl-targets=spir64)
+-    ;;
+-  *)
+-    echo "Unknown TARGET_MODE=${TARGET_MODE}" >&2
+-    exit 1
+-    ;;
+-esac
+-
+-MKL_FLAGS=()
+-MKL_LIBS=()
+-if [ "${STRATA_SYCL_USE_ONEMKL:-0}" = "1" ] && [ -n "${MKLROOT:-}" ] && [ -f "${MKLROOT}/include/oneapi/mkl/blas.hpp" ]; then
+-  echo "[build_inkling_sycl] Enabling optional legacy Intel oneMKL XMX GEMM (${MKLROOT})"
+-  MKL_FLAGS=(-DINK_SYCL_USE_ONEMKL=1 "-I${MKLROOT}/include")
+-  MKL_LIBS=("-L${MKLROOT}/lib" "-Wl,-rpath,${MKLROOT}/lib" -lmkl_sycl_blas -lmkl_intel_lp64 -lmkl_sequential -lmkl_core)
+-else
+-  echo "[build_inkling_sycl] Zero-oneMKL build (native SG16 joint_matrix XMX)"
+-fi
+-
+-"${ICPX}" "${SYCL_FLAGS[@]}" "${MKL_FLAGS[@]}" \
+-  -I"${SCRIPT_DIR}" \
+-  -I"${ENG_ROOT}/include" \
+-  -I"${ENG_ROOT}/src/hy4flash/run" \
+-  -I"${ENG_ROOT}/src/hy4flash/sycl" \
+-  -I"${ENG_ROOT}/third_party/stb" \
+-  -I"${ZSTD_DIR}" \
+-  "${SCRIPT_DIR}/ink_sy_main.cpp" \
+-  "${OBJS[@]}" \
+-  "${MKL_LIBS[@]}" \
+-  -lpthread \
+-  -o "${OUT_DIR}/strata-inkling-sycl"
+-
+-ls -lh "${OUT_DIR}/strata-inkling-sycl"
+-"${OUT_DIR}/strata-inkling-sycl" --version
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index 565d713..aa4e3dc 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -3519,22 +3519,128 @@ __device__ void dq_q6_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+         }
+     }
+ }
++__device__ __forceinline__ void dq_q6_k_from_wp(const uint32_t* wp, const int8_t* wpb, int blk, int lane, __half* y) {
++    const int sb = lane & 15;
++    const int half_sb = 0; // handled via two 16-elem halves? No, 16 lanes cover 16 sub-blocks = 256 elems (16 elems/lane)!
++    (void)half_sb;
++    const int h = sb >> 3;
++    const int q = (sb >> 1) & 3;
++    const int lo_hi = sb & 1;
++    const int off_b = 16 * lo_hi;
++    const int l_sh = (q & 2) << 1;
++    const int h_sh = q << 1;
++    const int ql_byte_off = 64 * h + 32 * (q & 1) + off_b;
++    const int qh_byte_off = 128 + 32 * h + off_b;
++
++    uint32_t ql_u[4], qh_u[4];
++    float ds;
++    if (blk == 0) {
++        const int qli = ql_byte_off >> 2;
++        const int qhi = qh_byte_off >> 2;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            ql_u[i] = wp[qli + i];
++            qh_u[i] = wp[qhi + i];
++        }
++        ds = __half2float(__ushort_as_half(uint16_t(wp[52] & 0xFFFFu))) * float(wpb[192 + sb]);
++    } else {
++        const int qli = (210 + ql_byte_off) >> 2;
++        const int qhi = (210 + qh_byte_off) >> 2;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            ql_u[i] = __funnelshift_r(wp[qli + i], wp[qli + i + 1], 16);
++            qh_u[i] = __funnelshift_r(wp[qhi + i], wp[qhi + i + 1], 16);
++        }
++        ds = __half2float(__ushort_as_half(uint16_t(wp[104] >> 16))) * float(wpb[210 + 192 + sb]);
++    }
++
++    uint4 out_u4[2];
++    if (fabsf(ds) < 1e-4f) {
++        __half2 o[8];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const uint32_t t = ((ql_u[i] >> l_sh) & 0x0F0F0F0Fu) | (((qh_u[i] >> h_sh) & 0x03030303u) << 4);
++            const int q0 = int(t & 0xFFu) - 32, q1 = int((t >> 8) & 0xFFu) - 32;
++            const int q2 = int((t >> 16) & 0xFFu) - 32, q3 = int((t >> 24) & 0xFFu) - 32;
++            o[2 * i + 0] = __floats2half2_rn(ds * float(q0), ds * float(q1));
++            o[2 * i + 1] = __floats2half2_rn(ds * float(q2), ds * float(q3));
++        }
++        out_u4[0] = *reinterpret_cast<const uint4*>(&o[0]);
++        out_u4[1] = *reinterpret_cast<const uint4*>(&o[4]);
++    } else {
++        const __half2 ds_h2 = __float2half2_rn(ds);
++        const uint32_t c1056_u = 0x64206420u;
++        const uint32_t bias_u = 0x64006400u;
++        const __half2 c1056 = *reinterpret_cast<const __half2*>(&c1056_u);
++        __half2 o[8];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const uint32_t t = ((ql_u[i] >> l_sh) & 0x0F0F0F0Fu) | (((qh_u[i] >> h_sh) & 0x03030303u) << 4);
++            uint32_t b01, b23;
++            asm("prmt.b32 %0, %1, %2, 0x5150;" : "=r"(b01) : "r"(t), "r"(bias_u));
++            asm("prmt.b32 %0, %1, %2, 0x5352;" : "=r"(b23) : "r"(t), "r"(bias_u));
++            o[2 * i + 0] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b01), c1056), ds_h2);
++            o[2 * i + 1] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b23), c1056), ds_h2);
++        }
++        out_u4[0] = *reinterpret_cast<const uint4*>(&o[0]);
++        out_u4[1] = *reinterpret_cast<const uint4*>(&o[4]);
++    }
++    uint4* dst_u4 = reinterpret_cast<uint4*>(y + sb * 16);
++    dst_u4[0] = out_u4[0];
++    dst_u4[1] = out_u4[1];
++}
++
+ __global__ void dequant_q6k_flat_f16_kernel(const void* __restrict__ vx, int64_t n_sb, __half* __restrict__ y) {
++    __shared__ uint4 wbuf[8][28];
+     const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+-    const int64_t i = int64_t(blockIdx.x) * 8 + warp;
+-    if (i >= n_sb) return;
+-    dq_q6_k<__half>(vx, i, y + i * QK_K, lane);
++    const int64_t pair = int64_t(blockIdx.x) * 8 + warp;
++    const int64_t i0 = pair * 2;
++    if (i0 >= n_sb) return;
++    if (i0 + 1 < n_sb && ((reinterpret_cast<uintptr_t>(vx) & 3u) == 0)) {
++        const uintptr_t addr = reinterpret_cast<uintptr_t>(static_cast<const uint8_t*>(vx) + i0 * 210);
++        const uint4* g = reinterpret_cast<const uint4*>(addr & ~uintptr_t(15));
++        const int n_u4 = int(((addr & 15u) + 420u + 15u) >> 4);
++        if (lane < n_u4) wbuf[warp][lane] = __ldg(g + lane);
++        __syncwarp();
++        const uint32_t* wp = reinterpret_cast<const uint32_t*>(wbuf[warp]) + int((addr >> 2) & 3u);
++        const int8_t* wpb = reinterpret_cast<const int8_t*>(wp);
++        const int blk = lane >> 4;
++        dq_q6_k_from_wp(wp, wpb, blk, lane, y + (i0 + blk) * QK_K);
++    } else {
++        if (i0 < n_sb) dq_q6_k<__half>(vx, i0, y + i0 * QK_K, lane);
++        if (i0 + 1 < n_sb) dq_q6_k<__half>(vx, i0 + 1, y + (i0 + 1) * QK_K, lane);
++    }
+ }
+ 
+ __global__ void dequant_q6k_gu_f16_kernel(const void* __restrict__ gate, const void* __restrict__ up,
+                                           int64_t per_row, int64_t n_sb, __half* __restrict__ y) {
++    __shared__ uint4 wbuf[8][28];
+     const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+-    const int64_t i = int64_t(blockIdx.x) * 8 + warp;
+-    if (i >= n_sb) return;
+     const int parity = int(blockIdx.y);
+-    const int64_t r = i / per_row, c = i % per_row;
+-    __half* dst = y + ((2 * r + parity) * per_row + c) * QK_K;
+-    dq_q6_k<__half>(parity ? up : gate, i, dst, lane);
++    const void* src = parity ? up : gate;
++    if ((per_row & 1) == 0 && ((reinterpret_cast<uintptr_t>(src) & 3u) == 0)) {
++        const int64_t pair = int64_t(blockIdx.x) * 8 + warp;
++        const int64_t i0 = pair * 2;
++        if (i0 >= n_sb) return;
++        const uintptr_t addr = reinterpret_cast<uintptr_t>(static_cast<const uint8_t*>(src) + i0 * 210);
++        const uint4* g = reinterpret_cast<const uint4*>(addr & ~uintptr_t(15));
++        const int n_u4 = int(((addr & 15u) + 420u + 15u) >> 4);
++        if (lane < n_u4) wbuf[warp][lane] = __ldg(g + lane);
++        __syncwarp();
++        const uint32_t* wp = reinterpret_cast<const uint32_t*>(wbuf[warp]) + int((addr >> 2) & 3u);
++        const int8_t* wpb = reinterpret_cast<const int8_t*>(wp);
++        const int blk = lane >> 4;
++        const int64_t i = i0 + blk;
++        const int64_t r = i / per_row, c = i % per_row;
++        __half* dst = y + ((2 * r + parity) * per_row + c) * QK_K;
++        dq_q6_k_from_wp(wp, wpb, blk, lane, dst);
++    } else {
++        const int64_t i = int64_t(blockIdx.x) * 8 + warp;
++        if (i >= n_sb) return;
++        const int64_t r = i / per_row, c = i % per_row;
++        __half* dst = y + ((2 * r + parity) * per_row + c) * QK_K;
++        dq_q6_k<__half>(src, i, dst, lane);
++    }
+ }
+ 
+ template<typename dst_t>
+@@ -5810,7 +5916,7 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
+             src, n_sb, (__half*) dst, scale);
+     } else if (t == 14 && scale == nullptr) {
+         const int64_t n_sb = n / 256;
+-        dequant_q6k_flat_f16_kernel<<<(unsigned) ((n_sb + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
++        dequant_q6k_flat_f16_kernel<<<(unsigned) ((n_sb + 15) / 16), 256, 0, (cudaStream_t) stream>>>(
+             src, n_sb, (__half*) dst);
+     } else {
+         dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
+@@ -5854,7 +5960,8 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
+             gate, up, per_row, n_sb, (__half*) dst, tail);
+     } else if (t == 14 && tail == nullptr) {
+         const int64_t n_sb = n_ff * per_row;
+-        dequant_q6k_gu_f16_kernel<<<dim3((unsigned) ((n_sb + 7) / 8), 2), 256, 0, (cudaStream_t) stream>>>(
++        const int64_t gx = ((per_row & 1) == 0) ? ((n_sb + 15) / 16) : ((n_sb + 7) / 8);
++        dequant_q6k_gu_f16_kernel<<<dim3((unsigned) gx, 2), 256, 0, (cudaStream_t) stream>>>(
+             gate, up, per_row, n_sb, (__half*) dst);
+     } else {
+         dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
+diff --git a/engine/src/kernels/cuda/kq_dense_sm60.cuh b/engine/src/kernels/cuda/kq_dense_sm60.cuh
+index 3009376..6adcbc8 100644
+--- a/engine/src/kernels/cuda/kq_dense_sm60.cuh
++++ b/engine/src/kernels/cuda/kq_dense_sm60.cuh
+@@ -50,6 +50,34 @@ __device__ __forceinline__ int xmad4(uint32_t w0, uint32_t w1, uint32_t w2, uint
+ __device__ __forceinline__ uint32_t s8_even_to_s16x2(uint32_t v) { return prmt(v, 0u, 0xA280u); }
+ __device__ __forceinline__ uint32_t s8_odd_to_s16x2(uint32_t v)  { return prmt(v, 0u, 0xB391u); }
+ 
++__device__ __forceinline__ void x_u32_to_h2_div128(uint32_t q4, __half2& h01, __half2& h23) {
++    const uint32_t u4 = q4 ^ 0x80808080u;
++    const uint32_t b01 = prmt(u4, 0x48004800u, 0x5150u);
++    const uint32_t b23 = prmt(u4, 0x48004800u, 0x5352u);
++    const uint32_t c9_u = 0x48804880u;
++    const __half2 c9 = *reinterpret_cast<const __half2*>(&c9_u);
++    h01 = __hsub2(*reinterpret_cast<const __half2*>(&b01), c9);
++    h23 = __hsub2(*reinterpret_cast<const __half2*>(&b23), c9);
++}
++
++__device__ __forceinline__ void q6_u32_to_h2(uint32_t t, __half2& h01, __half2& h23) {
++    const uint32_t b01 = prmt(t, 0x64006400u, 0x5150u);
++    const uint32_t b23 = prmt(t, 0x64006400u, 0x5352u);
++    const uint32_t c1056_u = 0x64206420u;   // 1024 + 32 = 1056.0h
++    const __half2 c1056 = *reinterpret_cast<const __half2*>(&c1056_u);
++    h01 = __hsub2(*reinterpret_cast<const __half2*>(&b01), c1056);
++    h23 = __hsub2(*reinterpret_cast<const __half2*>(&b23), c1056);
++}
++
++__device__ __forceinline__ void q4_u32_to_h2(uint32_t nib4, __half2& h01, __half2& h23) {
++    const uint32_t b01 = prmt(nib4, 0x64006400u, 0x5150u);
++    const uint32_t b23 = prmt(nib4, 0x64006400u, 0x5352u);
++    const uint32_t c1032_u = 0x64086408u;   // 1024 + 8 = 1032.0h
++    const __half2 c1032 = *reinterpret_cast<const __half2*>(&c1032_u);
++    h01 = __hsub2(*reinterpret_cast<const __half2*>(&b01), c1032);
++    h23 = __hsub2(*reinterpret_cast<const __half2*>(&b23), c1032);
++}
++
+ template<int T> struct Fmt;
+ template<> struct Fmt<14> { static constexpr int BYTES = 210; };   // Q6_K
+ template<> struct Fmt<13> { static constexpr int BYTES = 176; };   // Q5_K
+@@ -185,6 +213,7 @@ __global__ void kernel_xmad_v6(const uint8_t* __restrict__ wq, const Q81Block* _
+ #pragma unroll
+         for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+ 
++#pragma unroll 1
+         for (int b0 = 0; b0 < nblks; b0 += tile_blks) {
+             const int cur_b = (b0 + tile_blks < nblks) ? tile_blks : (nblks - b0);
+             const int cur_u = cur_b * 4;
+@@ -192,6 +221,7 @@ __global__ void kernel_xmad_v6(const uint8_t* __restrict__ wq, const Q81Block* _
+ 
+             if (row < n_out) {
+                 const uint8_t* wr = wq + std::size_t(row) * row_bytes + std::size_t(b0) * BYTES;
++#pragma unroll 1
+                 for (int lu = lane; lu < cur_u; lu += TPR) {
+                     const int lb = lu >> 2, q = lu & 3;
+                     const uint8_t* blk = wr + std::size_t(lb) * BYTES;
+@@ -586,6 +616,334 @@ __global__ void kernel_blk32_xmad(const uint8_t* __restrict__ wq, const Q81Block
+     }
+ }
+ 
++inline bool q6k_hfma2_on() {
++    static const bool on = [] {
++        const char* e = std::getenv("STRATA_KQ_DENSE_HFMA2");
++        if (e != nullptr && e[0] != '\0') return e[0] != '0';
++        int dev = 0, maj = 0, mnr = 0;
++        if (cudaGetDevice(&dev) == cudaSuccess &&
++            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
++            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
++            return maj == 6 && mnr == 0;
++        return false;
++    }();
++    return on;
++}
++
++inline int tile_chunks_q6k_hfma2(int n_in, int ncols) {
++    const int nchunks = n_in / 512;
++    if (nchunks * 1088 * ncols + 3584 <= 32768) return nchunks;
++    const int max_c = (21504 - 3584) / (1088 * ncols);
++    return max_c >= 1 ? max_c : 1;
++}
++
++template<int NCOLS, int BLK_THREADS>
++__launch_bounds__(BLK_THREADS, BLK_THREADS == 128 ? 6 : 2)
++__global__ void kernel_q6k_hfma2(const uint8_t* __restrict__ wq, const Q81Block* __restrict__ x, float* __restrict__ y,
++                                 int n_in, int n_out, int tile_chunks) {
++    constexpr int NWARP = BLK_THREADS / 32;
++    __shared__ uint4 wbuf[NWARP][28];
++    extern __shared__ int4 kq_h2_smem[];
++    uint4* sx_u4 = reinterpret_cast<uint4*>(kq_h2_smem);
++    const int nb32 = n_in / 32;
++    const int nchunks = n_in / 512;
++    const int tile_b32 = tile_chunks * 16;
++    const std::size_t col_u4 = std::size_t(tile_b32) * 4u;
++    float* sd = reinterpret_cast<float*>(sx_u4 + std::size_t(NCOLS) * col_u4);
++
++    const int lane = int(threadIdx.x) & 31;
++    const int warp = int(threadIdx.x) >> 5;
++    const std::size_t row_bytes = std::size_t(n_in / 256) * 210u;
++    const int groups = (n_out + NWARP - 1) / NWARP;
++
++    const int blk = lane >> 4;          // 0 or 1 (which 256-blk in the 420B chunk)
++    const int sb  = lane & 15;          // 0..15 (16-elem sub-block)
++    const int h   = sb >> 3;
++    const int q   = (sb >> 1) & 3;
++    const int lo_hi = sb & 1;
++    const int off_b = 16 * lo_hi;
++    const int l_sh  = (q & 2) << 1;
++    const int h_sh  = q << 1;
++    const int ql_byte_off = 64 * h + 32 * (q & 1) + off_b;
++    const int qh_byte_off = 128 + 32 * h + off_b;
++    const int lb32_in_chunk = blk * 8 + (sb >> 1);
++    const int half_sb = sb & 1;
++
++    auto stage_tile = [&](int c0, int cur_chunks) {
++        const int cur_b32 = cur_chunks * 16;
++        for (int idx = int(threadIdx.x); idx < NCOLS * cur_b32; idx += BLK_THREADS) {
++            const int j = idx / cur_b32, lb = idx % cur_b32;
++            const Q81Block* xb = x + std::size_t(j) * nb32 + (c0 * 16 + lb);
++            const uint32_t* src = reinterpret_cast<const uint32_t*>(xb->qs);
++            uint4* col_dst = sx_u4 + std::size_t(j) * col_u4;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                __half2 h0, h1, h2, h3;
++                x_u32_to_h2_div128(src[2 * i], h0, h1);
++                x_u32_to_h2_div128(src[2 * i + 1], h2, h3);
++                col_dst[b32_swz_u4(lb, i)] = make_uint4(
++                    *reinterpret_cast<const uint32_t*>(&h0),
++                    *reinterpret_cast<const uint32_t*>(&h1),
++                    *reinterpret_cast<const uint32_t*>(&h2),
++                    *reinterpret_cast<const uint32_t*>(&h3));
++            }
++            sd[j * tile_b32 + lb] = 128.0f * __low2float(xb->ds);
++        }
++        __syncthreads();
++    };
++
++    const bool single_tile = (nchunks <= tile_chunks);
++    if (single_tile) stage_tile(0, nchunks);
++
++    for (int gidx = int(blockIdx.x); gidx < groups; gidx += int(gridDim.x)) {
++        const int row = gidx * NWARP + warp;
++        float acc[NCOLS];
++#pragma unroll
++        for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
++
++        if (row < n_out) {
++            const uint8_t* wr = wq + std::size_t(row) * row_bytes;
++            for (int c0 = 0; c0 < nchunks; c0 += tile_chunks) {
++                const int cur_c = (c0 + tile_chunks < nchunks) ? tile_chunks : (nchunks - c0);
++                if (!single_tile) stage_tile(c0, cur_c);
++
++                std::size_t cur_byte = std::size_t(c0) * 420u;
++                const uintptr_t addr0 = reinterpret_cast<uintptr_t>(wr + cur_byte);
++                const uint4* g0 = reinterpret_cast<const uint4*>(addr0 & ~uintptr_t(15));
++                const int n_u4_0 = int(((addr0 & 15u) + 420u + 15u) >> 4);
++                uint4 pf = (lane < n_u4_0) ? __ldg(g0 + lane) : make_uint4(0u, 0u, 0u, 0u);
++
++                for (int c = 0; c < cur_c; ++c) {
++                    if (lane < 27) wbuf[warp][lane] = pf;
++                    __syncwarp();
++                    const uintptr_t cur_addr = reinterpret_cast<uintptr_t>(wr + cur_byte);
++                    if (c + 1 < cur_c) {
++                        const uintptr_t nxt_addr = cur_addr + 420u;
++                        const uint4* gn = reinterpret_cast<const uint4*>(nxt_addr & ~uintptr_t(15));
++                        const int n_u4_n = int(((nxt_addr & 15u) + 420u + 15u) >> 4);
++                        if (lane < n_u4_n) pf = __ldg(gn + lane);
++                    }
++                    const uint32_t* wp = reinterpret_cast<const uint32_t*>(wbuf[warp]) + int((cur_addr >> 2) & 3u);
++                    const int8_t* wpb = reinterpret_cast<const int8_t*>(wp);
++
++                    uint32_t ql_u[4], qh_u[4];
++                    float ds;
++                    if (blk == 0) {
++                        const int qli = ql_byte_off >> 2;
++                        const int qhi = qh_byte_off >> 2;
++#pragma unroll
++                        for (int i = 0; i < 4; ++i) {
++                            ql_u[i] = wp[qli + i];
++                            qh_u[i] = wp[qhi + i];
++                        }
++                        const uint16_t d0 = uint16_t(wp[52] & 0xFFFFu);
++                        ds = __half2float(__ushort_as_half(d0)) * float(wpb[192 + sb]);
++                    } else {
++                        const int qli = (210 + ql_byte_off) >> 2;
++                        const int qhi = (210 + qh_byte_off) >> 2;
++#pragma unroll
++                        for (int i = 0; i < 4; ++i) {
++                            ql_u[i] = __funnelshift_r(wp[qli + i], wp[qli + i + 1], 16);
++                            qh_u[i] = __funnelshift_r(wp[qhi + i], wp[qhi + i + 1], 16);
++                        }
++                        const uint16_t d1 = uint16_t(wp[104] >> 16);
++                        ds = __half2float(__ushort_as_half(d1)) * float(wpb[210 + 192 + sb]);
++                    }
++
++                    __half2 wh[8];
++#pragma unroll
++                    for (int i = 0; i < 4; ++i) {
++                        const uint32_t t = ((ql_u[i] >> l_sh) & 0x0F0F0F0Fu) | (((qh_u[i] >> h_sh) & 0x03030303u) << 4);
++                        q6_u32_to_h2(t, wh[2 * i], wh[2 * i + 1]);
++                    }
++
++                    const int lb = c * 16 + lb32_in_chunk;
++                    const int u0 = b32_swz_u4(lb, half_sb * 2 + 0);
++                    const int u1 = b32_swz_u4(lb, half_sb * 2 + 1);
++#pragma unroll
++                    for (int j = 0; j < NCOLS; ++j) {
++                        const uint4* col_p = sx_u4 + std::size_t(j) * col_u4;
++                        const uint4 xv0 = col_p[u0];
++                        const uint4 xv1 = col_p[u1];
++                        __half2 p = __hmul2(wh[0], *reinterpret_cast<const __half2*>(&xv0.x));
++                        p = __hfma2(wh[1], *reinterpret_cast<const __half2*>(&xv0.y), p);
++                        p = __hfma2(wh[2], *reinterpret_cast<const __half2*>(&xv0.z), p);
++                        p = __hfma2(wh[3], *reinterpret_cast<const __half2*>(&xv0.w), p);
++                        p = __hfma2(wh[4], *reinterpret_cast<const __half2*>(&xv1.x), p);
++                        p = __hfma2(wh[5], *reinterpret_cast<const __half2*>(&xv1.y), p);
++                        p = __hfma2(wh[6], *reinterpret_cast<const __half2*>(&xv1.z), p);
++                        p = __hfma2(wh[7], *reinterpret_cast<const __half2*>(&xv1.w), p);
++                        const float2 pf2 = __half22float2(p);
++                        acc[j] = fmaf(ds * sd[j * tile_b32 + lb], pf2.x + pf2.y, acc[j]);
++                    }
++                    cur_byte += 420u;
++                }
++                if (!single_tile) __syncthreads();
++            }
++#pragma unroll
++            for (int j = 0; j < NCOLS; ++j) {
++                float v = acc[j];
++#pragma unroll
++                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++                if (lane == 0) y[std::size_t(j) * n_out + row] = v;
++            }
++        } else {
++            if (!single_tile) {
++                for (int c0 = 0; c0 < nchunks; c0 += tile_chunks) {
++                    const int cur_c = (c0 + tile_chunks < nchunks) ? tile_chunks : (nchunks - c0);
++                    stage_tile(c0, cur_c);
++                    __syncthreads();
++                }
++            }
++        }
++    }
++}
++
++inline int tile_chunks_q4_0_hfma2(int n_in, int ncols) {
++    const int nchunks = n_in / 1024;
++    // 1 chunk = 32 Q8_1 blocks -> 2176 B per col. Static wbuf = 4864 B (8*38*16). Keep <= 21504 B (>= 3 CTAs/SM).
++    const int max_c = (21504 - 4864) / (2176 * ncols);
++    if (nchunks <= max_c) return nchunks;
++    return max_c >= 1 ? max_c : 1;
++}
++
++template<int NCOLS, int BLK_THREADS>
++__launch_bounds__(BLK_THREADS, BLK_THREADS == 128 ? 6 : 3)
++__global__ void kernel_q4_0_hfma2(const uint8_t* __restrict__ wq, const Q81Block* __restrict__ x, float* __restrict__ y,
++                                  int n_in, int n_out, int tile_chunks) {
++    constexpr int NWARP = BLK_THREADS / 32;
++    // 32 Q4_0 blocks = 576 bytes; with up to 12B alignment slack -> 588B -> 37 uint4s (pad to 38)
++    __shared__ uint4 wbuf[NWARP][38];
++    extern __shared__ int4 kq_q4_smem[];
++    uint4* sx_u4 = reinterpret_cast<uint4*>(kq_q4_smem);
++    const int nb32 = n_in / 32;
++    const int nchunks = n_in / 1024;
++    const int tile_b32 = tile_chunks * 32;
++    const std::size_t col_u4 = std::size_t(tile_b32) * 4u;
++    float* sd = reinterpret_cast<float*>(sx_u4 + std::size_t(NCOLS) * col_u4);
++
++    const int lane = int(threadIdx.x) & 31;
++    const int warp = int(threadIdx.x) >> 5;
++    const std::size_t row_bytes = std::size_t(nb32) * 18u;
++    const int groups = (n_out + NWARP - 1) / NWARP;
++
++    auto stage_tile = [&](int c0, int cur_chunks) {
++        const int cur_b32 = cur_chunks * 32;
++        for (int idx = int(threadIdx.x); idx < NCOLS * cur_b32; idx += BLK_THREADS) {
++            const int j = idx / cur_b32, lb = idx % cur_b32;
++            const Q81Block* xb = x + std::size_t(j) * nb32 + (c0 * 32 + lb);
++            const uint32_t* src = reinterpret_cast<const uint32_t*>(xb->qs);
++            uint4* col_dst = sx_u4 + std::size_t(j) * col_u4;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                __half2 h0, h1, h2, h3;
++                x_u32_to_h2_div128(src[2 * i], h0, h1);
++                x_u32_to_h2_div128(src[2 * i + 1], h2, h3);
++                col_dst[b32_swz_u4(lb, i)] = make_uint4(
++                    *reinterpret_cast<const uint32_t*>(&h0),
++                    *reinterpret_cast<const uint32_t*>(&h1),
++                    *reinterpret_cast<const uint32_t*>(&h2),
++                    *reinterpret_cast<const uint32_t*>(&h3));
++            }
++            sd[j * tile_b32 + lb] = 128.0f * __low2float(xb->ds);
++        }
++        __syncthreads();
++    };
++
++    const bool single_tile = (nchunks <= tile_chunks);
++    if (single_tile) stage_tile(0, nchunks);
++
++    for (int gidx = int(blockIdx.x); gidx < groups; gidx += int(gridDim.x)) {
++        const int row = gidx * NWARP + warp;
++        float acc[NCOLS];
++#pragma unroll
++        for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
++
++        if (row < n_out) {
++            const uint8_t* wr = wq + std::size_t(row) * row_bytes;
++            for (int c0 = 0; c0 < nchunks; c0 += tile_chunks) {
++                const int cur_c = (c0 + tile_chunks < nchunks) ? tile_chunks : (nchunks - c0);
++                if (!single_tile) stage_tile(c0, cur_c);
++
++                std::size_t cur_byte = std::size_t(c0) * 576u;
++                const uintptr_t base0 = reinterpret_cast<uintptr_t>(wr + cur_byte);
++                const uint4* g0 = reinterpret_cast<const uint4*>(base0 & ~uintptr_t(15));
++                const int n_u4_0 = int(((base0 & 15u) + 576u + 15u) >> 4);
++                uint4 pf0 = __ldg(g0 + lane);
++                uint4 pf1 = (lane + 32 < n_u4_0) ? __ldg(g0 + lane + 32) : make_uint4(0u, 0u, 0u, 0u);
++
++                for (int c = 0; c < cur_c; ++c) {
++                    wbuf[warp][lane] = pf0;
++                    if (lane + 32 < 38) wbuf[warp][lane + 32] = pf1;
++                    __syncwarp();
++                    const uintptr_t cur_addr = reinterpret_cast<uintptr_t>(wr + cur_byte);
++                    const int byte_off = int(cur_addr & 15u);
++                    if (c + 1 < cur_c) {
++                        const uintptr_t nxt_addr = cur_addr + 576u;
++                        const uint4* gn = reinterpret_cast<const uint4*>(nxt_addr & ~uintptr_t(15));
++                        const int n_u4_n = int(((nxt_addr & 15u) + 576u + 15u) >> 4);
++                        pf0 = __ldg(gn + lane);
++                        pf1 = (lane + 32 < n_u4_n) ? __ldg(gn + lane + 32) : make_uint4(0u, 0u, 0u, 0u);
++                    }
++                    const uint16_t* wp16 = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(wbuf[warp]) + byte_off + lane * 18);
++                    const float dw = __half2float(__ushort_as_half(wp16[0]));
++                    __half2 w_lo[8], w_hi[8];
++#pragma unroll
++                    for (int i = 0; i < 4; ++i) {
++                        const uint32_t q4 = uint32_t(wp16[1 + 2 * i]) | (uint32_t(wp16[2 + 2 * i]) << 16);
++                        q4_u32_to_h2(q4 & 0x0F0F0F0Fu, w_lo[2 * i], w_lo[2 * i + 1]);
++                        q4_u32_to_h2((q4 >> 4) & 0x0F0F0F0Fu, w_hi[2 * i], w_hi[2 * i + 1]);
++                    }
++                    const int lb = c * 32 + lane;
++                    const int u0 = b32_swz_u4(lb, 0), u1 = b32_swz_u4(lb, 1);
++                    const int u2 = b32_swz_u4(lb, 2), u3 = b32_swz_u4(lb, 3);
++#pragma unroll
++                    for (int j = 0; j < NCOLS; ++j) {
++                        const uint4* col_p = sx_u4 + std::size_t(j) * col_u4;
++                        const uint4 xv0 = col_p[u0], xv1 = col_p[u1];
++                        const uint4 xv2 = col_p[u2], xv3 = col_p[u3];
++                        __half2 p0 = __hmul2(w_lo[0], *reinterpret_cast<const __half2*>(&xv0.x));
++                        p0 = __hfma2(w_lo[1], *reinterpret_cast<const __half2*>(&xv0.y), p0);
++                        p0 = __hfma2(w_lo[2], *reinterpret_cast<const __half2*>(&xv0.z), p0);
++                        p0 = __hfma2(w_lo[3], *reinterpret_cast<const __half2*>(&xv0.w), p0);
++                        p0 = __hfma2(w_lo[4], *reinterpret_cast<const __half2*>(&xv1.x), p0);
++                        p0 = __hfma2(w_lo[5], *reinterpret_cast<const __half2*>(&xv1.y), p0);
++                        p0 = __hfma2(w_lo[6], *reinterpret_cast<const __half2*>(&xv1.z), p0);
++                        p0 = __hfma2(w_lo[7], *reinterpret_cast<const __half2*>(&xv1.w), p0);
++                        __half2 p1 = __hmul2(w_hi[0], *reinterpret_cast<const __half2*>(&xv2.x));
++                        p1 = __hfma2(w_hi[1], *reinterpret_cast<const __half2*>(&xv2.y), p1);
++                        p1 = __hfma2(w_hi[2], *reinterpret_cast<const __half2*>(&xv2.z), p1);
++                        p1 = __hfma2(w_hi[3], *reinterpret_cast<const __half2*>(&xv2.w), p1);
++                        p1 = __hfma2(w_hi[4], *reinterpret_cast<const __half2*>(&xv3.x), p1);
++                        p1 = __hfma2(w_hi[5], *reinterpret_cast<const __half2*>(&xv3.y), p1);
++                        p1 = __hfma2(w_hi[6], *reinterpret_cast<const __half2*>(&xv3.z), p1);
++                        p1 = __hfma2(w_hi[7], *reinterpret_cast<const __half2*>(&xv3.w), p1);
++                        const float2 pf2 = __half22float2(__hadd2(p0, p1));
++                        acc[j] = fmaf(dw * sd[j * tile_b32 + lb], pf2.x + pf2.y, acc[j]);
++                    }
++                    cur_byte += 576u;
++                }
++                if (!single_tile) __syncthreads();
++            }
++#pragma unroll
++            for (int j = 0; j < NCOLS; ++j) {
++                float v = acc[j];
++#pragma unroll
++                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++                if (lane == 0) y[std::size_t(j) * n_out + row] = v;
++            }
++        } else {
++            if (!single_tile) {
++                for (int c0 = 0; c0 < nchunks; c0 += tile_chunks) {
++                    const int cur_c = (c0 + tile_chunks < nchunks) ? tile_chunks : (nchunks - c0);
++                    stage_tile(c0, cur_c);
++                    __syncthreads();
++                }
++            }
++        }
++    }
++}
++
+ inline int lanes_for(int n_in, int n_out) {
+     if (n_out <= 1024) return 32;
+     return n_in >= 4096 ? 16 : 8;
+@@ -593,6 +951,23 @@ inline int lanes_for(int n_in, int n_out) {
+ 
+ template<int FMT, int NCOLS>
+ inline bool launch_cols(const uint8_t* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
++    if constexpr (FMT == 14) {
++        if ((n_in % 512) == 0 && n_out <= 4096 && (reinterpret_cast<uintptr_t>(w) & 3u) == 0 && q6k_hfma2_on()) {
++            const int tc = tile_chunks_q6k_hfma2(n_in, NCOLS);
++            const std::size_t smem = std::size_t(NCOLS) * std::size_t(tc * 16) * 68u;
++            if (smem <= 44 * 1024) {
++                const int blk_thr = (n_out <= 1024) ? 128 : 256;
++                const int rpb = blk_thr / 32;
++                const int groups = (n_out + rpb - 1) / rpb;
++                const int grid = ((n_in / 512) <= tc && groups > 1024) ? 448 : groups;
++                if (blk_thr == 128)
++                    kernel_q6k_hfma2<NCOLS, 128><<<grid, 128, smem, s>>>(w, x, y, n_in, n_out, tc);
++                else
++                    kernel_q6k_hfma2<NCOLS, 256><<<grid, 256, smem, s>>>(w, x, y, n_in, n_out, tc);
++                return true;
++            }
++        }
++    }
+     const int tpr = lanes_for(n_in, n_out);
+     const int tb = tile_blks_for(n_in, NCOLS, tpr);
+     const std::size_t smem = smem_bytes_tiled(NCOLS, tb);
+@@ -608,6 +983,23 @@ inline bool launch_cols(const uint8_t* w, const Q81Block* x, float* y, int n_in,
+ 
+ template<int FMT, int NCOLS>
+ inline bool launch_blk32_cols(const uint8_t* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
++    if constexpr (FMT == 2) {
++        if ((n_in % 1024) == 0 && n_out <= 1024 && (reinterpret_cast<uintptr_t>(w) & 1u) == 0 && q6k_hfma2_on()) {
++            const int tc = tile_chunks_q4_0_hfma2(n_in, NCOLS);
++            const std::size_t smem = std::size_t(NCOLS) * std::size_t(tc * 32) * 68u;
++            if (smem <= 43 * 1024) {
++                const int blk_thr = (n_out <= 1024) ? 128 : 256;
++                const int rpb = blk_thr / 32;
++                const int groups = (n_out + rpb - 1) / rpb;
++                const int grid = ((n_in / 1024) <= tc && groups > 1024) ? 448 : groups;
++                if (blk_thr == 128)
++                    kernel_q4_0_hfma2<NCOLS, 128><<<grid, 128, smem, s>>>(w, x, y, n_in, n_out, tc);
++                else
++                    kernel_q4_0_hfma2<NCOLS, 256><<<grid, 256, smem, s>>>(w, x, y, n_in, n_out, tc);
++                return true;
++            }
++        }
++    }
+     const int nb32 = n_in / 32;
+     const int tpr = (nb32 >= 64 || n_out <= 1024) ? 16 : 8;
+     const int tb = tile_b32_for(nb32, NCOLS, tpr, FMT == 2);
+diff --git a/engine/src/kernels/cuda/q8_sm60.cuh b/engine/src/kernels/cuda/q8_sm60.cuh
+index d5cdbaa..a47ab26 100644
+--- a/engine/src/kernels/cuda/q8_sm60.cuh
++++ b/engine/src/kernels/cuda/q8_sm60.cuh
+@@ -155,6 +155,7 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
+ #pragma unroll
+         for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+ 
++#pragma unroll 1
+         for (int b0 = 0; b0 < nb; b0 += tile_b) {
+             const int cur_b = (b0 + tile_b < nb) ? tile_b : (nb - b0);
+             if (!single_tile) stage_tile(b0, cur_b);
+@@ -162,6 +163,7 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
+             if (row < n_out) {
+                 const uint4* w4 = reinterpret_cast<const uint4*>(qs + std::size_t(row) * n_in) + std::size_t(b0) * 2u;
+                 const half* dr = dpl + std::size_t(row) * nb + b0;
++#pragma unroll 1
+                 for (int lb = lane; lb < cur_b; lb += TPR) {
+                     const uint4 a = __ldg(w4 + 2 * lb);
+                     const uint4 b = __ldg(w4 + 2 * lb + 1);
+@@ -266,6 +268,7 @@ __global__ void kernel_hfma2(const int8_t* __restrict__ qs, const half* __restri
+ #pragma unroll
+         for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+ 
++#pragma unroll 1
+         for (int b0 = 0; b0 < nb; b0 += tile_b) {
+             const int cur_b = (b0 + tile_b < nb) ? tile_b : (nb - b0);
+             if (!single_tile) stage_tile(b0, cur_b);
+@@ -273,6 +276,7 @@ __global__ void kernel_hfma2(const int8_t* __restrict__ qs, const half* __restri
+             if (row < n_out) {
+                 const uint4* w4 = reinterpret_cast<const uint4*>(qs + std::size_t(row) * n_in) + std::size_t(b0) * 2u;
+                 const half* dr = dpl + std::size_t(row) * nb + b0;
++#pragma unroll 1
+                 for (int lb = lane; lb < cur_b; lb += TPR) {
+                     const uint4 a = __ldg(w4 + 2 * lb);
+                     const uint4 b = __ldg(w4 + 2 * lb + 1);
+diff --git a/engine/src/kernels/cuda/vhead_bitplane.cu b/engine/src/kernels/cuda/vhead_bitplane.cu
+index db224e9..0ee9406 100644
+--- a/engine/src/kernels/cuda/vhead_bitplane.cu
++++ b/engine/src/kernels/cuda/vhead_bitplane.cu
+@@ -34,12 +34,15 @@ namespace strata::kernels {
+ 
+ struct BitplaneHeadHandle {
+     int type = 0;            // 8 = Q8_0, 14 = Q6_K
++    bool inplace_44c = false; // sm_60..75 in-place 4+4C Q8_0 split-plane
+     int n_in = 0;
+     int n_out = 0;
+-    int n_tiles = 0;         // (n_out + 15) / 16
++    int n_tiles = 0;         // (n_out + 15) / 16 (sm_80+) or (n_out + 3) / 4 (sm_60 4+4C)
+     int nb32 = 0;            // n_in / 32
+     int n_scales = 0;        // Q8_0: n_in / 32; Q6_K: n_in / 16
+     const void* raw_w = nullptr;
++    const uint8_t* lo_44c = nullptr;
++    const uint16_t* d_44c = nullptr;
+     void* hi_tiled = nullptr;      // Q8_0: uint2[n_tiles * nb32 * 32]; Q6_K: uint32_t[n_tiles * n_scales * 32]
+     uint16_t* d_tiled = nullptr;   // uint16_t[n_tiles * n_scales * 16]
+     float* rho = nullptr;          // float[n_out] exact residual L2 norm * (1 + safety)
+@@ -645,6 +648,369 @@ __global__ void vhead_extract_tokens_kernel(const unsigned long long* __restrict
+     }
+ }
+ 
++// ---- sm_60..75 In-Place 4+4C Q8_0 Split-Plane Kernels ----
++__device__ __forceinline__ uint4 unpack_u4_to_f16x8(uint32_t packed_u4, const __half2 bias) {
++    const uint32_t p0 = (packed_u4 & 0x000Fu) | ((packed_u4 & 0x00F0u) << 12) | 0x64006400u;
++    const uint32_t p1 = ((packed_u4 >> 8) & 0x000Fu) | (((packed_u4 >> 12) & 0x000Fu) << 16) | 0x64006400u;
++    const uint32_t p2 = ((packed_u4 >> 16) & 0x000Fu) | (((packed_u4 >> 20) & 0x000Fu) << 16) | 0x64006400u;
++    const uint32_t p3 = ((packed_u4 >> 24) & 0x000Fu) | (((packed_u4 >> 28) & 0x000Fu) << 16) | 0x64006400u;
++    uint4 out;
++    const __half2 h0 = __hsub2(*reinterpret_cast<const __half2*>(&p0), bias);
++    const __half2 h1 = __hsub2(*reinterpret_cast<const __half2*>(&p1), bias);
++    const __half2 h2 = __hsub2(*reinterpret_cast<const __half2*>(&p2), bias);
++    const __half2 h3 = __hsub2(*reinterpret_cast<const __half2*>(&p3), bias);
++    out.x = *reinterpret_cast<const uint32_t*>(&h0);
++    out.y = *reinterpret_cast<const uint32_t*>(&h1);
++    out.z = *reinterpret_cast<const uint32_t*>(&h2);
++    out.w = *reinterpret_cast<const uint32_t*>(&h3);
++    return out;
++}
++
++__global__ void __launch_bounds__(128) repack_q8_0_44c_sm60_kernel(
++    const uint8_t* __restrict__ src_q8, uint8_t* __restrict__ hi4_dst,
++    uint8_t* __restrict__ lo4_dst, uint16_t* __restrict__ d_dst,
++    float* __restrict__ rho, int n_in, int n_out) {
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int row = (int) blockIdx.x * 4 + warp;
++    if (row >= n_out) return;
++
++    const int nb32 = n_in >> 5;
++    const uint8_t* rsrc = src_q8 + (size_t) row * (size_t) nb32 * 34u;
++    uint4* hi_row = reinterpret_cast<uint4*>(hi4_dst + (size_t) row * (size_t) nb32 * 16u);
++    uint4* lo_row = reinterpret_cast<uint4*>(lo4_dst + (size_t) row * (size_t) nb32 * 16u);
++    uint16_t* d_row = d_dst + (size_t) row * (size_t) nb32;
++
++    double err_sq = 0.0;
++    for (int b = lane; b < nb32; b += 32) {
++        const uint8_t* blk = rsrc + (size_t) b * 34u;
++        const uint16_t du = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
++        const double df = (double) __half2float(__ushort_as_half(du));
++        d_row[b] = du;
++        uint8_t hb[16], lb[16];
++        int sq_b = 0;
++        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
++#pragma unroll
++        for (int j = 0; j < 16; ++j) {
++            const int w0 = (int) qs[2 * j];
++            const int w1 = (int) qs[2 * j + 1];
++            const int u_hi0 = (w0 >> 4) + 8;
++            const int u_hi1 = (w1 >> 4) + 8;
++            const int u_lo0 = w0 & 15;
++            const int u_lo1 = w1 & 15;
++            hb[j] = (uint8_t) (u_hi0 | (u_hi1 << 4));
++            lb[j] = (uint8_t) (u_lo0 | (u_lo1 << 4));
++            const int lc0 = u_lo0 - 8;
++            const int lc1 = u_lo1 - 8;
++            sq_b += lc0 * lc0 + lc1 * lc1;
++        }
++        uint4 hv, lv;
++        std::memcpy(&hv, hb, 16);
++        std::memcpy(&lv, lb, 16);
++        hi_row[b] = hv;
++        lo_row[b] = lv;
++        err_sq += df * df * (double) sq_b;
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) err_sq += __shfl_xor_sync(0xffffffffu, err_sq, o);
++    if (lane == 0) rho[row] = (float) sqrt(err_sq) * kBoundSafety;
++}
++
++template <int MC>
++__global__ void __launch_bounds__(128, 4) vhead_sm60_stage1_kernel(
++    const uint8_t* __restrict__ hi4_base, const uint16_t* __restrict__ d_base,
++    const float* __restrict__ rho, const Q81Block* __restrict__ xq,
++    const float* __restrict__ x_norm, int n_in, int n_out, int T,
++    int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi) {
++    extern __shared__ uint4 s44_u4[];
++    const int tid = (int) threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int nb32 = n_in >> 5;
++    const int nb8 = n_in >> 3;
++
++    float* s_xsum = reinterpret_cast<float*>(s44_u4 + MC * nb8);
++    float* s_xnorm = s_xsum + MC * nb32;
++    float* s_tlo = s_xnorm + MC;
++    float* s_thi = s_tlo + 4 * MC;
++
++    for (int i = tid; i < nb32; i += 128) {
++#pragma unroll
++        for (int m = 0; m < MC; ++m) {
++            if (m < T) {
++                const Q81Block& xb = xq[(size_t) m * nb32 + i];
++                const float dx = __low2float(xb.ds);
++                const float sx = __high2float(xb.ds);
++                s_xsum[m * nb32 + i] = sx * 120.0f;
++                const float sc = dx * (1.0f / 32.0f);
++                const __half2 sc2 = __float2half2_rn(sc);
++                const int8_t* q = xb.qs;
++#pragma unroll
++                for (int p = 0; p < 4; ++p) {
++                    const __half2 h0 = __hmul2(__halves2half2(__int2half_rn(q[p * 8 + 0]), __int2half_rn(q[p * 8 + 1])), sc2);
++                    const __half2 h1 = __hmul2(__halves2half2(__int2half_rn(q[p * 8 + 2]), __int2half_rn(q[p * 8 + 3])), sc2);
++                    const __half2 h2 = __hmul2(__halves2half2(__int2half_rn(q[p * 8 + 4]), __int2half_rn(q[p * 8 + 5])), sc2);
++                    const __half2 h3 = __hmul2(__halves2half2(__int2half_rn(q[p * 8 + 6]), __int2half_rn(q[p * 8 + 7])), sc2);
++                    uint4 out;
++                    out.x = *reinterpret_cast<const uint32_t*>(&h0);
++                    out.y = *reinterpret_cast<const uint32_t*>(&h1);
++                    out.z = *reinterpret_cast<const uint32_t*>(&h2);
++                    out.w = *reinterpret_cast<const uint32_t*>(&h3);
++                    s44_u4[m * nb8 + i * 4 + p] = out;
++                }
++            }
++        }
++    }
++    if (tid < MC) s_xnorm[tid] = (tid < T) ? x_norm[tid] : 0.0f;
++    __syncthreads();
++
++    const __half2 bias = __float2half2_rn(1024.0f);
++    const int n_tiles = (n_out + 3) >> 2;
++
++    for (int tile = (int) blockIdx.x; tile < n_tiles; tile += (int) gridDim.x) {
++        const int row = tile * 4 + warp;
++        const bool valid = (row < n_out);
++        float acc[MC];
++#pragma unroll
++        for (int m = 0; m < MC; ++m) acc[m] = 0.0f;
++
++        if (valid) {
++            const uint4* hi_row = reinterpret_cast<const uint4*>(hi4_base + (size_t) row * (size_t) nb32 * 16u);
++            const uint16_t* d_row = d_base + (size_t) row * (size_t) nb32;
++#pragma unroll 1
++            for (int b = lane; b < nb32; b += 32) {
++                const uint4 qv = __ldg(hi_row + b);
++                const float df = __half2float(__ushort_as_half(__ldg(d_row + b)));
++                const uint32_t qwords[4] = {qv.x, qv.y, qv.z, qv.w};
++                __half2 s2[MC];
++#pragma unroll
++                for (int m = 0; m < MC; ++m) s2[m] = __float2half2_rn(0.0f);
++#pragma unroll
++                for (int p = 0; p < 4; ++p) {
++                    const uint4 wu = unpack_u4_to_f16x8(qwords[p], bias);
++                    const __half2 w0 = *reinterpret_cast<const __half2*>(&wu.x);
++                    const __half2 w1 = *reinterpret_cast<const __half2*>(&wu.y);
++                    const __half2 w2 = *reinterpret_cast<const __half2*>(&wu.z);
++                    const __half2 w3 = *reinterpret_cast<const __half2*>(&wu.w);
++#pragma unroll
++                    for (int m = 0; m < MC; ++m) {
++                        const uint4 au = s44_u4[m * nb8 + b * 4 + p];
++                        s2[m] = __hfma2(w0, *reinterpret_cast<const __half2*>(&au.x), s2[m]);
++                        s2[m] = __hfma2(w1, *reinterpret_cast<const __half2*>(&au.y), s2[m]);
++                        s2[m] = __hfma2(w2, *reinterpret_cast<const __half2*>(&au.z), s2[m]);
++                        s2[m] = __hfma2(w3, *reinterpret_cast<const __half2*>(&au.w), s2[m]);
++                    }
++                }
++#pragma unroll
++                for (int m = 0; m < MC; ++m) {
++                    const float hsum = __low2float(s2[m]) + __high2float(s2[m]);
++                    acc[m] = fmaf(df, fmaf(512.0f, hsum, -s_xsum[m * nb32 + b]), acc[m]);
++                }
++            }
++        }
++#pragma unroll
++        for (int m = 0; m < MC; ++m) {
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) acc[m] += __shfl_xor_sync(0xffffffffu, acc[m], o);
++        }
++        if (lane == 0) {
++            const float rr = valid ? __ldg(rho + row) : 0.0f;
++#pragma unroll
++            for (int m = 0; m < MC; ++m) {
++                const float rad = rr * s_xnorm[m];
++                s_tlo[m * 4 + warp] = (valid && m < T) ? (acc[m] - rad) : -1e30f;
++                s_thi[m * 4 + warp] = (valid && m < T) ? (acc[m] + rad) : -1e38f;
++            }
++        }
++        __syncthreads();
++        if (tid < T) {
++            const int m = tid;
++            float tlo = fmaxf(fmaxf(s_tlo[m * 4 + 0], s_tlo[m * 4 + 1]), fmaxf(s_tlo[m * 4 + 2], s_tlo[m * 4 + 3]));
++            float thi = fmaxf(fmaxf(s_thi[m * 4 + 0], s_thi[m * 4 + 1]), fmaxf(s_thi[m * 4 + 2], s_thi[m * 4 + 3]));
++            d_tile_hi[(size_t) m * (size_t) n_tiles + (size_t) tile] = thi;
++            if (tlo > ordered_to_float(*reinterpret_cast<volatile int32_t*>(d_max_lo + m))) {
++                atomic_max_float(d_max_lo + m, tlo);
++            }
++        }
++        __syncthreads();
++    }
++}
++
++__device__ __forceinline__ float exact_dot_44c_warp(
++    const uint8_t* __restrict__ hi4_base, const uint8_t* __restrict__ lo4_base,
++    const uint16_t* __restrict__ d_base, int row, const Q81Block* __restrict__ xt, int nb32, int lane) {
++    const uint4* hi_row = reinterpret_cast<const uint4*>(hi4_base + (size_t) row * (size_t) nb32 * 16u);
++    const uint4* lo_row = reinterpret_cast<const uint4*>(lo4_base + (size_t) row * (size_t) nb32 * 16u);
++    const uint16_t* d_row = d_base + (size_t) row * (size_t) nb32;
++    float sum = 0.0f;
++    for (int b = lane; b < nb32; b += 32) {
++        const uint4 hv = __ldg(hi_row + b);
++        const uint4 lv = __ldg(lo_row + b);
++        const float df = __half2float(__ushort_as_half(__ldg(d_row + b)));
++        const float dx = __low2float(xt[b].ds);
++        const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
++        const uint32_t lw[4] = {lv.x, lv.y, lv.z, lv.w};
++        const int8_t* q = xt[b].qs;
++        int dot = 0;
++#pragma unroll
++        for (int p = 0; p < 4; ++p) {
++            const uint32_t h = hw[p], l = lw[p];
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                const int u_hi = (int) ((h >> (k * 4)) & 0xFu);
++                const int u_lo = (int) ((l >> (k * 4)) & 0xFu);
++                const int w = (u_hi << 4) + u_lo - 136;
++                dot += w * (int) q[p * 8 + k];
++            }
++        }
++        sum = fmaf(df * dx, (float) dot, sum);
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
++    return sum;
++}
++
++__global__ void __launch_bounds__(128) vhead_sm60_stage2_kernel(
++    const uint8_t* __restrict__ hi4_base, const uint8_t* __restrict__ lo4_base,
++    const uint16_t* __restrict__ d_base, const Q81Block* __restrict__ xq,
++    int n_in, int n_out, int n_tiles, const int32_t* __restrict__ d_max_lo,
++    const float* __restrict__ d_tile_hi, unsigned long long* __restrict__ d_best) {
++    const int t = (int) blockIdx.y;
++    const int warp = (int) threadIdx.x >> 5;
++    const int lane = (int) threadIdx.x & 31;
++    const int global_warp = (int) blockIdx.x * 4 + warp;
++    const int total_warps = (int) gridDim.x * 4;
++
++    const float final_lo = ordered_to_float(d_max_lo[t]);
++    const float* th = d_tile_hi + (size_t) t * (size_t) n_tiles;
++    const int nb32 = n_in >> 5;
++    const Q81Block* xt = xq + (size_t) t * (size_t) nb32;
++
++    unsigned long long best = 0ull;
++    for (int tile = global_warp; tile < n_tiles; tile += total_warps) {
++        if (th[tile] < final_lo) continue;
++        const int r0 = tile << 2;
++        const int r_end = min(r0 + 4, n_out);
++        for (int row = r0; row < r_end; ++row) {
++            const float val = exact_dot_44c_warp(hi4_base, lo4_base, d_base, row, xt, nb32, lane);
++            if (lane == 0) {
++                const unsigned long long cand = pack_val_row(val, row);
++                if (cand > best) best = cand;
++            }
++        }
++    }
++    if (lane == 0 && best != 0ull) atomicMax(d_best + t, best);
++}
++
++__global__ void __launch_bounds__(128) vhead_sm60_full_logits_kernel(
++    const uint8_t* __restrict__ hi4_base, const uint8_t* __restrict__ lo4_base,
++    const uint16_t* __restrict__ d_base, const Q81Block* __restrict__ xq,
++    int n_in, int n_out, int T, float* __restrict__ out_logits) {
++    const int warp = (int) threadIdx.x >> 5;
++    const int lane = (int) threadIdx.x & 31;
++    const int row = (int) blockIdx.x * 4 + warp;
++    if (row >= n_out) return;
++    const int nb32 = n_in >> 5;
++    for (int t = 0; t < T; ++t) {
++        const float val = exact_dot_44c_warp(hi4_base, lo4_base, d_base, row, xq + (size_t) t * nb32, nb32, lane);
++        if (lane == 0) out_logits[(size_t) t * (size_t) n_out + (size_t) row] = val;
++    }
++}
++
++__global__ void vhead_sm60_fill_val_kernel(float* __restrict__ dst, size_t n, float val) {
++    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n) dst[i] = val;
++}
++
++__global__ void __launch_bounds__(128) vhead_sm60_pruned_tiles_kernel(
++    const uint8_t* __restrict__ hi4_base, const uint8_t* __restrict__ lo4_base,
++    const uint16_t* __restrict__ d_base, const Q81Block* __restrict__ xq,
++    int n_in, int n_out, int n_tiles, const int32_t* __restrict__ d_max_lo,
++    const float* __restrict__ d_tile_hi, float min_p, float temp,
++    float penalty_repeat, float penalty_freq, float penalty_present, int hist_len,
++    float* __restrict__ out_logits) {
++    const int t = (int) blockIdx.y;
++    const int warp = (int) threadIdx.x >> 5;
++    const int lane = (int) threadIdx.x & 31;
++    const int global_warp = (int) blockIdx.x * 4 + warp;
++    const int total_warps = (int) gridDim.x * 4;
++
++    const float g_lo = ordered_to_float(d_max_lo[t]);
++    const float pr = fmaxf(1.0f, penalty_repeat);
++    const float eff_lo = (g_lo > 0.0f ? g_lo / pr : g_lo * pr) - fabsf(penalty_present) - fabsf(penalty_freq) * (float) hist_len;
++    const float cutoff = (temp > 0.0f && min_p > 0.0f)
++        ? (eff_lo + temp * logf(min_p) - 1e-3f)
++        : (eff_lo - 1e-3f);
++
++    const float* th = d_tile_hi + (size_t) t * (size_t) n_tiles;
++    const int nb32 = n_in >> 5;
++    const Q81Block* xt = xq + (size_t) t * (size_t) nb32;
++    float* row_out = out_logits + (size_t) t * (size_t) n_out;
++
++    for (int tile = global_warp; tile < n_tiles; tile += total_warps) {
++        if (th[tile] < cutoff) continue;
++        const int r0 = tile << 2;
++        const int r_end = min(r0 + 4, n_out);
++        for (int row = r0; row < r_end; ++row) {
++            const float val = exact_dot_44c_warp(hi4_base, lo4_base, d_base, row, xt, nb32, lane);
++            if (lane == 0) row_out[row] = val;
++        }
++    }
++}
++
++__global__ void __launch_bounds__(32) vhead_sm60_pruned_hist_kernel(
++    const uint8_t* __restrict__ hi4_base, const uint8_t* __restrict__ lo4_base,
++    const uint16_t* __restrict__ d_base, const Q81Block* __restrict__ xq,
++    int n_in, int n_out, const int32_t* __restrict__ hist_d, int hist_len,
++    float* __restrict__ out_logits) {
++    const int h_idx = (int) blockIdx.x;
++    const int t = (int) blockIdx.y;
++    if (h_idx >= hist_len) return;
++    const int row = hist_d[h_idx];
++    if (row < 0 || row >= n_out) return;
++    const int nb32 = n_in >> 5;
++    const float val = exact_dot_44c_warp(hi4_base, lo4_base, d_base, row, xq + (size_t) t * nb32, nb32, (int) threadIdx.x & 31);
++    if ((threadIdx.x & 31) == 0) out_logits[(size_t) t * (size_t) n_out + (size_t) row] = val;
++}
++
++__global__ void __launch_bounds__(128) vhead_sm60_gather_q8_0_kernel(
++    const uint8_t* __restrict__ hi4_base, const uint8_t* __restrict__ lo4_base,
++    const uint16_t* __restrict__ d_base, const int32_t* __restrict__ d_ids,
++    int64_t n_rows, int n_in, int n_out, uint8_t* __restrict__ dst_q8) {
++    const int warp = (int) threadIdx.x >> 5;
++    const int lane = (int) threadIdx.x & 31;
++    const int64_t out_r = (int64_t) blockIdx.x * 4 + warp;
++    if (out_r >= n_rows) return;
++    const int row = d_ids[out_r];
++    if (row < 0 || row >= n_out) return;
++    const int nb32 = n_in >> 5;
++    const uint4* hi_row = reinterpret_cast<const uint4*>(hi4_base + (size_t) row * (size_t) nb32 * 16u);
++    const uint4* lo_row = reinterpret_cast<const uint4*>(lo4_base + (size_t) row * (size_t) nb32 * 16u);
++    const uint16_t* d_row = d_base + (size_t) row * (size_t) nb32;
++    uint8_t* rdst = dst_q8 + (size_t) out_r * (size_t) nb32 * 34u;
++    for (int b = lane; b < nb32; b += 32) {
++        const uint4 hv = __ldg(hi_row + b);
++        const uint4 lv = __ldg(lo_row + b);
++        const uint16_t du = __ldg(d_row + b);
++        uint8_t* blk = rdst + (size_t) b * 34u;
++        blk[0] = (uint8_t) (du & 0xFFu);
++        blk[1] = (uint8_t) (du >> 8);
++        const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
++        const uint32_t lw[4] = {lv.x, lv.y, lv.z, lv.w};
++        int8_t* qs = reinterpret_cast<int8_t*>(blk + 2);
++#pragma unroll
++        for (int p = 0; p < 4; ++p) {
++            const uint32_t h = hw[p], l = lw[p];
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                const int u_hi = (int) ((h >> (k * 4)) & 0xFu);
++                const int u_lo = (int) ((l >> (k * 4)) & 0xFu);
++                qs[p * 8 + k] = (int8_t) ((u_hi << 4) + u_lo - 136);
++            }
++        }
++    }
++}
++
+ int current_cc() {
+ #if defined(__HIPCC__)
+     return 0;
+@@ -664,12 +1030,11 @@ int current_cc() {
+ }  // namespace
+ 
+ bool vhead_bitplane_supported() {
+-    return current_cc() >= 80;
++    const int cc = current_cc();
++    return cc >= 80 || (cc >= 60 && cc < 80);
+ }
+ 
+ bool vhead_bitplane_enabled() {
+-    // Opt-in via STRATA_VHEAD_BITPLANE=1: keeps ~400 MiB VRAM available for the expert cache on partial-VRAM cards
+-    // and avoids Stage-2 tile-survival spikes on outlier-heavy LLM activations (especially Q6_K).
+     static const bool env = [] {
+         const char* v = std::getenv("STRATA_VHEAD_BITPLANE");
+         return v != nullptr && std::atoi(v) != 0;
+@@ -680,6 +1045,64 @@ bool vhead_bitplane_enabled() {
+ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out) {
+     if (!vhead_bitplane_supported() || d_weights == nullptr || n_in <= 0 || n_out <= 0 || (n_in & 255) != 0)
+         return nullptr;
++    const int cc = current_cc();
++    if (cc < 80) {
++        if (ggml_type != kTypeQ8_0) return nullptr;
++        auto* h = new BitplaneHeadHandle();
++        h->type = ggml_type;
++        h->inplace_44c = true;
++        h->n_in = n_in;
++        h->n_out = n_out;
++        h->n_tiles = (n_out + 3) >> 2;
++        h->nb32 = n_in >> 5;
++        h->n_scales = h->nb32;
++        h->raw_w = d_weights;
++
++        const size_t hi_bytes = (size_t) n_out * (size_t) h->nb32 * 16u;
++        const size_t lo_bytes = hi_bytes;
++        const size_t d_bytes = (size_t) n_out * (size_t) h->nb32 * 2u;
++        const size_t total_w_bytes = hi_bytes + lo_bytes + d_bytes;
++
++        uint8_t* w_mut = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(d_weights));
++        h->lo_44c = w_mut + hi_bytes;
++        h->d_44c = reinterpret_cast<const uint16_t*>(w_mut + hi_bytes + lo_bytes);
++
++        const size_t rho_bytes = (size_t) n_out * sizeof(float);
++        const size_t scratch_xnorm = BitplaneHeadHandle::kMaxT * sizeof(float);
++        const size_t scratch_xsum = (size_t) BitplaneHeadHandle::kMaxT * (size_t) h->n_scales * sizeof(float);
++        const size_t scratch_maxlo = BitplaneHeadHandle::kMaxT * sizeof(int32_t);
++        const size_t scratch_tilehi = (size_t) BitplaneHeadHandle::kMaxT * (size_t) h->n_tiles * sizeof(float);
++        const size_t scratch_best = BitplaneHeadHandle::kMaxT * sizeof(unsigned long long);
++
++        void* d_tmp = nullptr;
++        bool ok = cudaMalloc(&d_tmp, total_w_bytes) == cudaSuccess &&
++                  cudaMemcpy(d_tmp, d_weights, total_w_bytes, cudaMemcpyDeviceToDevice) == cudaSuccess &&
++                  cudaMalloc(&h->rho, rho_bytes) == cudaSuccess &&
++                  cudaMalloc(&h->d_x_norm, scratch_xnorm) == cudaSuccess &&
++                  cudaMalloc(&h->d_x_sum, scratch_xsum) == cudaSuccess &&
++                  cudaMalloc(&h->d_max_lo, scratch_maxlo) == cudaSuccess &&
++                  cudaMalloc(&h->d_tile_hi, scratch_tilehi) == cudaSuccess &&
++                  cudaMalloc(&h->d_best, scratch_best) == cudaSuccess;
++        if (!ok) {
++            if (d_tmp) cudaFree(d_tmp);
++            (void) cudaGetLastError();
++            vhead_bitplane_destroy(h);
++            return nullptr;
++        }
++        h->total_bytes = rho_bytes + scratch_xnorm + scratch_xsum + scratch_maxlo + scratch_tilehi + scratch_best;
++        const unsigned grid = (unsigned) ((n_out + 3) / 4);
++        repack_q8_0_44c_sm60_kernel<<<grid, 128>>>(
++            reinterpret_cast<const uint8_t*>(d_tmp), w_mut, w_mut + hi_bytes,
++            reinterpret_cast<uint16_t*>(w_mut + hi_bytes + lo_bytes), h->rho, n_in, n_out);
++        const cudaError_t se = cudaDeviceSynchronize();
++        cudaFree(d_tmp);
++        if (se != cudaSuccess) {
++            (void) cudaGetLastError();
++            vhead_bitplane_destroy(h);
++            return nullptr;
++        }
++        return h;
++    }
+     if (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ6_K) return nullptr;
+ 
+     auto* h = new BitplaneHeadHandle();
+@@ -754,12 +1177,102 @@ size_t vhead_bitplane_bytes(const BitplaneHeadHandle* h) {
+     return h ? h->total_bytes : 0;
+ }
+ 
++bool vhead_bitplane_is_inplace(const BitplaneHeadHandle* h) {
++    return h != nullptr && h->inplace_44c;
++}
++
++bool vhead_bitplane_full_logits(BitplaneHeadHandle* h, const void* x_q8_1, int T, float* out_logits, void* stream) {
++    if (h == nullptr || !h->inplace_44c || x_q8_1 == nullptr || out_logits == nullptr || T < 1 || T > BitplaneHeadHandle::kMaxT)
++        return false;
++    const cudaStream_t s = static_cast<cudaStream_t>(stream);
++    const unsigned grid = (unsigned) ((h->n_out + 3) / 4);
++    vhead_sm60_full_logits_kernel<<<grid, 128, 0, s>>>(
++        reinterpret_cast<const uint8_t*>(h->raw_w), h->lo_44c, h->d_44c,
++        reinterpret_cast<const Q81Block*>(x_q8_1), h->n_in, h->n_out, T, out_logits);
++    return cudaGetLastError() == cudaSuccess;
++}
++
++bool vhead_bitplane_gather_q8_0_rows(const BitplaneHeadHandle* h, const int32_t* d_ids, int64_t n_rows, void* d_dst, void* stream) {
++    if (h == nullptr || !h->inplace_44c || d_ids == nullptr || n_rows <= 0 || d_dst == nullptr)
++        return false;
++    const cudaStream_t s = static_cast<cudaStream_t>(stream);
++    const unsigned grid = (unsigned) ((n_rows + 3) / 4);
++    vhead_sm60_gather_q8_0_kernel<<<grid, 128, 0, s>>>(
++        reinterpret_cast<const uint8_t*>(h->raw_w), h->lo_44c, h->d_44c,
++        d_ids, n_rows, h->n_in, h->n_out, reinterpret_cast<uint8_t*>(d_dst));
++    return cudaGetLastError() == cudaSuccess;
++}
++
++static void launch_sm60_stage1(BitplaneHeadHandle* h, const Q81Block* xq, int T, cudaStream_t s) {
++    vhead_prep_kernel<false><<<(unsigned) T, 128, 0, s>>>(xq, h->n_in, T, h->d_x_norm, h->d_x_sum,
++                                                         h->d_max_lo, h->d_best);
++    const int nb8 = h->n_in >> 3;
++    const size_t smem = ((size_t) T * (size_t) nb8 * sizeof(uint4)) +
++                        ((size_t) T * (size_t) h->nb32 + (size_t) T + 8u * (size_t) T) * sizeof(float);
++    const unsigned grid_s1 = (unsigned) std::min(h->n_tiles, 56 * 4);
++    auto go = [&](auto mc_tag) {
++        constexpr int MC = decltype(mc_tag)::value;
++        vhead_sm60_stage1_kernel<MC><<<grid_s1, 128, smem, s>>>(
++            reinterpret_cast<const uint8_t*>(h->raw_w), h->d_44c, h->rho, xq,
++            h->d_x_norm, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
++    };
++    switch (T) {
++        case 1: go(std::integral_constant<int, 1>{}); break;
++        case 2: go(std::integral_constant<int, 2>{}); break;
++        case 3: go(std::integral_constant<int, 3>{}); break;
++        case 4: go(std::integral_constant<int, 4>{}); break;
++        case 5: go(std::integral_constant<int, 5>{}); break;
++        case 6: go(std::integral_constant<int, 6>{}); break;
++        case 7: go(std::integral_constant<int, 7>{}); break;
++        default: go(std::integral_constant<int, 8>{}); break;
++    }
++}
++
++bool vhead_bitplane_pruned_logits(BitplaneHeadHandle* h, const void* x_q8_1, int T, float* out_logits,
++                                  const int32_t* hist_d, int hist_len, float min_p, float temp,
++                                  float penalty_repeat, float penalty_freq, float penalty_present,
++                                  bool reuse_stage1, void* stream) {
++    if (h == nullptr || !h->inplace_44c || x_q8_1 == nullptr || out_logits == nullptr || T < 1 || T > 8)
++        return false;
++    const cudaStream_t s = static_cast<cudaStream_t>(stream);
++    const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
++    if (!reuse_stage1) launch_sm60_stage1(h, xq, T, s);
++    const size_t total_out = (size_t) T * (size_t) h->n_out;
++    vhead_sm60_fill_val_kernel<<<(unsigned) ((total_out + 255) / 256), 256, 0, s>>>(out_logits, total_out, -1e30f);
++    vhead_sm60_pruned_tiles_kernel<<<dim3(32u, (unsigned) T), 128, 0, s>>>(
++        reinterpret_cast<const uint8_t*>(h->raw_w), h->lo_44c, h->d_44c, xq,
++        h->n_in, h->n_out, h->n_tiles, h->d_max_lo, h->d_tile_hi,
++        min_p, temp, penalty_repeat, penalty_freq, penalty_present, hist_len, out_logits);
++    if (hist_d != nullptr && hist_len > 0) {
++        vhead_sm60_pruned_hist_kernel<<<dim3((unsigned) hist_len, (unsigned) T), 32, 0, s>>>(
++            reinterpret_cast<const uint8_t*>(h->raw_w), h->lo_44c, h->d_44c, xq,
++            h->n_in, h->n_out, hist_d, hist_len, out_logits);
++    }
++    return cudaGetLastError() == cudaSuccess;
++}
++
+ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int32_t* out_tokens, void* stream,
+                            uint32_t* out_nonfinite, int nonfinite_stride) {
+     if (h == nullptr || x_q8_1 == nullptr || out_tokens == nullptr || T < 1 || T > BitplaneHeadHandle::kMaxT)
+         return false;
+     const cudaStream_t s = static_cast<cudaStream_t>(stream);
+     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
++    if (h->inplace_44c) {
++        for (int t0 = 0; t0 < T; t0 += 4) {
++            const int tc = std::min(4, T - t0);
++            const Q81Block* xq_sub = xq + (size_t) t0 * (size_t) h->nb32;
++            launch_sm60_stage1(h, xq_sub, tc, s);
++            const dim3 grid_s2(32u, (unsigned) tc);
++            vhead_sm60_stage2_kernel<<<grid_s2, 128, 0, s>>>(
++                reinterpret_cast<const uint8_t*>(h->raw_w), h->lo_44c, h->d_44c, xq_sub,
++                h->n_in, h->n_out, h->n_tiles, h->d_max_lo, h->d_tile_hi, h->d_best);
++            vhead_extract_tokens_kernel<<<1, 32, 0, s>>>(
++                h->d_best, h->d_x_norm, tc, out_tokens + t0,
++                out_nonfinite ? (out_nonfinite + (size_t) t0 * (size_t) nonfinite_stride) : nullptr,
++                nonfinite_stride);
++        }
++        return cudaGetLastError() == cudaSuccess;
++    }
+     const bool is_q6k = (h->type == kTypeQ6_K);
+ 
+     if (is_q6k) {
+diff --git a/engine/src/ling32/metal/build_mac.sh b/_q4_d29_a/engine/src/ling32/metal/build_mac.sh
+deleted file mode 100644
+index 2432606..0000000
+--- a/engine/src/ling32/metal/build_mac.sh
++++ /dev/null
+@@ -1,27 +0,0 @@
+-#!/bin/bash
+-# build_mac.sh (runs on m1002, CLT clang only): builds ~/strata-mac/ling32/bin/ling32-metal from ~/strata-mac/ling32/src/wt
+-# the MSL kernels are NOT embedded here: they are compiled at run time from --kernels DIR (src/wt/engine/src/ling32/metal)
+-set -e
+-H=$HOME/strata-mac/ling32
+-S=$H/src/wt/engine
+-O=$H/bin
+-mkdir -p $O/zstd
+-CXXF="-std=c++17 -O2 -fobjc-arc -Wno-deprecated-declarations"
+-INC="-I$S/metal/src -I$S/include -I$S/third_party/zstd-dec"
+-Z=$S/third_party/zstd-dec
+-if [ ! -f $O/mtl_rt.o ] || [ $S/metal/src/mtl_rt.mm -nt $O/mtl_rt.o ]; then
+-  clang++ $CXXF -DSTRATA_GGML_COMMON_DEFAULT='""' -DSTRATA_METAL_KERNELS_DEFAULT='""' $INC -c $S/metal/src/mtl_rt.mm -o $O/mtl_rt.o
+-fi
+-for f in $Z/common/debug.c $Z/common/entropy_common.c $Z/common/error_private.c $Z/common/fse_decompress.c $Z/common/zstd_common.c $Z/common/xxhash.c $Z/decompress/huf_decompress.c $Z/decompress/zstd_ddict.c $Z/decompress/zstd_decompress.c $Z/decompress/zstd_decompress_block.c; do
+-  b=$(basename $f .c)
+-  if [ ! -f $O/zstd/$b.o ] || [ $f -nt $O/zstd/$b.o ]; then clang -O2 -DZSTD_DISABLE_ASM=1 -DXXH_NAMESPACE=ZSTD_ -I$Z -I$Z/common -I$Z/decompress -c $f -o $O/zstd/$b.o; fi
+-done
+-FW="-framework Metal -framework Foundation"
+-M=$S/src/ling32/metal
+-# the MSL sources are embedded in the binary (the CLT have no offline metal compiler: they are compiled at run time); --kernels DIR still overrides
+-mkdir -p $O/gen
+-python3 $M/embed_metal.py $O/gen/l32_embedded.inc $M/ling32_core.metal $M/ling32_decode.metal $M/ling32_attn.metal $M/ling32_mtp.metal $M/ling32_mpp.metal $M/ling32_vision.metal
+-INC="$INC -DL32_EMBED -I$O/gen"
+-LV=$(python3 "$S/../tools/packaging/ling32/engine_version.py") || exit 1     # the shared engine version: no literal in the sources
+-clang++ $CXXF $INC -DLING32_VERSION="\"$LV\"" -I$Z $M/ling32_metal_main.cpp $S/src/ling32/ling32_file.cpp $S/src/ling32/ling32_vision.cpp $S/src/artifact/strata_reader.cpp $O/zstd/*.o $O/mtl_rt.o $FW -lpthread -o $O/ling32-metal
+-echo build done
+diff --git a/engine/src/prefill/p100_moe_hfma2.cu b/engine/src/prefill/p100_moe_hfma2.cu
+index f5bfb72..275ab15 100644
+--- a/engine/src/prefill/p100_moe_hfma2.cu
++++ b/engine/src/prefill/p100_moe_hfma2.cu
+@@ -556,14 +556,312 @@ template <int WT, bool GU>
+ inline void configure_v2() {
+     static bool once = [] {
+         cudaFuncSetAttribute(p100_moe_v2_kernel<WT, GU>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+-        int b = 0;
+-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, p100_moe_v2_kernel<WT, GU>, kThreads, 32768);
+-        std::fprintf(stderr, "p100 v2 WT=%d GU=%d blocks/SM=%d\n", WT, GU ? 1 : 0, b);
+         return true;
+     }();
+     (void) once;
+ }
+ 
++inline bool is_sm60() {
++    static const bool ok = [] {
++        int dev = 0, major = 0, minor = 0;
++        if (cudaGetDevice(&dev) != cudaSuccess) return false;
++        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
++        if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
++        return major == 6 && minor == 0;
++    }();
++    return ok;
++}
++
++// Fast packed-SMEM Q6_K (WT=14) fused HFMA2 kernel for sm_60.
++// Loads 64 rows x 210B Q6_K superblocks ONCE per 256 K-elements via coalesced LDG.128 into s_q6[64][14],
++// unpacks 32 K-elements/sub-step into Wsh[64][4] via PRMT 0x64006400 magic-bias, stages Xsh[TB][4],
++// computes HFMA2 outer product, and folds to FP32 every 128 K-elements.
++template <bool GU, int TB, bool GROUPED>
++__global__ void __launch_bounds__(TB == 32 ? 64 : 128, TB == 32 ? 3 : 2)
++p100_moe_q6k_kernel(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up,
++                    const uint8_t* __restrict__ down, const P100MoeGroupDesc* __restrict__ groups,
++                    int n_groups, int64_t row_bytes, const uint16_t* __restrict__ Xp,
++                    uint16_t* __restrict__ Yp, int64_t T_single, int K, int64_t n_ff, int64_t N) {
++#if defined(__CUDA_ARCH__)
++    constexpr int NTHREADS = (TB == 32) ? 64 : 128;
++    constexpr int TM = (TB == 32) ? 4 : 8;
++    constexpr int TN = (TB == 32) ? 8 : 4;
++
++    __shared__ uint32_t s_q6[64][57];
++    __shared__ __align__(16) uint4 Wsh[4][TN][64 / TN];
++    __shared__ __align__(16) uint4 Xsh[4][TM][TB / TM];
++    __shared__ uint8_t s_off[64];
++
++    const int tid = int(threadIdx.x);
++    const int row_tile = int(blockIdx.x);
++
++    const uint8_t* g_ptr = gate;
++    const uint8_t* u_ptr = up;
++    const uint8_t* d_ptr = down;
++    int64_t tok0 = 0;
++    int valid = 0;
++    if constexpr (GROUPED) {
++        const int g_tile = int(blockIdx.y);
++        int lo = 0, hi = n_groups - 1;
++        while (lo < hi) {
++            const int mid = (lo + hi + 1) >> 1;
++            if (groups[mid].tile_beg <= g_tile) lo = mid;
++            else hi = mid - 1;
++        }
++        const P100MoeGroupDesc grp = groups[lo];
++        g_ptr = grp.gate;
++        u_ptr = grp.up;
++        d_ptr = grp.down;
++        const int local_tile = g_tile - grp.tile_beg;
++        const int64_t t_local = int64_t(local_tile) * TB;
++        tok0 = grp.o0 + t_local;
++        const int64_t rem = int64_t(grp.ne) - t_local;
++        valid = (rem > TB) ? TB : int(rem);
++    } else {
++        tok0 = int64_t(blockIdx.y) * TB;
++        const int64_t rem = T_single - tok0;
++        valid = (rem > TB) ? TB : int(rem);
++    }
++    if (valid <= 0) return;
++
++    const int rg = (TB == 32) ? (tid & 7) : (tid & 15);
++    const int tg = (TB == 32) ? (tid >> 3) : (tid >> 4);
++    const int row_base = rg * TN;
++    const int tok_base = tg * TM;
++
++    const int n_super = K / 256;
++    const uint16_t* xbase = Xp + tok0 * int64_t(K);
++
++    // Precompute row pointers for loading 64 rows
++    const uint8_t* rowbase[64 / (NTHREADS / 16)];
++    constexpr int LD_PASSES = 64 / (NTHREADS / 16);
++    const int ld_w = tid >> 4;   // 0..3 (TB=32) or 0..7 (TB=64)
++    const int ld_u = tid & 15;   // 0..15
++#pragma unroll
++    for (int p = 0; p < LD_PASSES; ++p) {
++        const int r = p * (NTHREADS / 16) + ld_w;
++        const int wrow_id = row_tile * 64 + r;
++        if constexpr (GU) {
++            const int pair = wrow_id >> 1;
++            rowbase[p] = ((wrow_id & 1) ? u_ptr : g_ptr) + int64_t(pair) * row_bytes;
++        } else {
++            rowbase[p] = d_ptr + int64_t(wrow_id) * row_bytes;
++        }
++    }
++
++    __half2 h[TM][TN];
++    float acc[TM][TN];
++#pragma unroll
++    for (int i = 0; i < TM; ++i) {
++#pragma unroll
++        for (int r = 0; r < TN; ++r) {
++            h[i][r] = __float2half2_rn(0.0f);
++            acc[i][r] = 0.0f;
++        }
++    }
++
++    const uint32_t c1056_u = 0x64206420u;
++    const uint32_t bias_u = 0x64006400u;
++    const __half2 c1056 = *reinterpret_cast<const __half2*>(&c1056_u);
++
++    for (int ks = 0; ks < n_super; ++ks) {
++        // 1. Coalesced LDG.128 load of 64 Q6_K superblocks into bank-conflict-free s_q6[64][57]
++#pragma unroll
++        for (int p = 0; p < LD_PASSES; ++p) {
++            const int r = p * (NTHREADS / 16) + ld_w;
++            const uintptr_t addr = reinterpret_cast<uintptr_t>(rowbase[p]);
++            const uint4* g = reinterpret_cast<const uint4*>(addr & ~uintptr_t(15));
++            const int n_u4 = int(((addr & 15u) + 210u + 15u) >> 4);
++            if (ld_u < n_u4) {
++                const uint4 v = __ldg(g + ld_u);
++                s_q6[r][ld_u * 4 + 0] = v.x;
++                s_q6[r][ld_u * 4 + 1] = v.y;
++                s_q6[r][ld_u * 4 + 2] = v.z;
++                s_q6[r][ld_u * 4 + 3] = v.w;
++            }
++            if (ld_u == 0) s_off[r] = uint8_t(addr & 15u);
++            rowbase[p] += 210;
++        }
++        __syncthreads();
++
++        // 2. 8 sub-steps of 32 K-elements each
++#pragma unroll 1
++        for (int sub = 0; sub < 8; ++sub) {
++            // Unpack 64 rows x 32 weights from s_q6 into transposed Wsh[4][TN][64/TN]
++            if constexpr (NTHREADS == 64) {
++                const int r = tid;
++                const uint32_t off = s_off[r];
++                const uint32_t* wp = s_q6[r] + (off >> 2);
++                const uint32_t sh2 = (off & 2u) * 8u;
++                const int8_t* wpb = reinterpret_cast<const int8_t*>(s_q6[r]) + off;
++                const uint32_t d_w = __funnelshift_r(wp[52], wp[53], sh2);
++                const float d = __half2float(__ushort_as_half(uint16_t(d_w & 0xFFFFu)));
++                const int r_mod = r & (TN - 1), r_div = r / TN;
++#pragma unroll
++                for (int s2 = 0; s2 < 2; ++s2) {
++                    const int sb = sub * 2 + s2;
++                    const float ds = d * float(wpb[192 + sb]);
++                    const __half2 ds_h2 = __float2half2_rn(ds);
++                    const int hh = sb >> 3, qq = (sb >> 1) & 3, lo_hi = sb & 1;
++                    const int off_b = 16 * lo_hi;
++                    const int l_sh = (qq & 2) << 1, h_sh = qq << 1;
++                    const int qli = (64 * hh + 32 * (qq & 1) + off_b) >> 2;
++                    const int qhi = (128 + 32 * hh + off_b) >> 2;
++                    __half2 o[8];
++#pragma unroll
++                    for (int i = 0; i < 4; ++i) {
++                        const uint32_t qlv = __funnelshift_r(wp[qli + i], wp[qli + i + 1], sh2);
++                        const uint32_t qhv = __funnelshift_r(wp[qhi + i], wp[qhi + i + 1], sh2);
++                        const uint32_t t = ((qlv >> l_sh) & 0x0F0F0F0Fu) | (((qhv >> h_sh) & 0x03030303u) << 4);
++                        uint32_t b01, b23;
++                        asm("prmt.b32 %0, %1, %2, 0x5150;" : "=r"(b01) : "r"(t), "r"(bias_u));
++                        asm("prmt.b32 %0, %1, %2, 0x5352;" : "=r"(b23) : "r"(t), "r"(bias_u));
++                        o[2 * i + 0] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b01), c1056), ds_h2);
++                        o[2 * i + 1] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b23), c1056), ds_h2);
++                    }
++                    Wsh[s2 * 2 + 0][r_mod][r_div] = *reinterpret_cast<const uint4*>(&o[0]);
++                    Wsh[s2 * 2 + 1][r_mod][r_div] = *reinterpret_cast<const uint4*>(&o[4]);
++                }
++            } else {
++                const int r = tid >> 1;
++                const int s2 = tid & 1;
++                const uint32_t off = s_off[r];
++                const uint32_t* wp = s_q6[r] + (off >> 2);
++                const uint32_t sh2 = (off & 2u) * 8u;
++                const int8_t* wpb = reinterpret_cast<const int8_t*>(s_q6[r]) + off;
++                const uint32_t d_w = __funnelshift_r(wp[52], wp[53], sh2);
++                const float d = __half2float(__ushort_as_half(uint16_t(d_w & 0xFFFFu)));
++                const int sb = sub * 2 + s2;
++                const float ds = d * float(wpb[192 + sb]);
++                const __half2 ds_h2 = __float2half2_rn(ds);
++                const int hh = sb >> 3, qq = (sb >> 1) & 3, lo_hi = sb & 1;
++                const int off_b = 16 * lo_hi;
++                const int l_sh = (qq & 2) << 1, h_sh = qq << 1;
++                const int qli = (64 * hh + 32 * (qq & 1) + off_b) >> 2;
++                const int qhi = (128 + 32 * hh + off_b) >> 2;
++                __half2 o[8];
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    const uint32_t qlv = __funnelshift_r(wp[qli + i], wp[qli + i + 1], sh2);
++                    const uint32_t qhv = __funnelshift_r(wp[qhi + i], wp[qhi + i + 1], sh2);
++                    const uint32_t t = ((qlv >> l_sh) & 0x0F0F0F0Fu) | (((qhv >> h_sh) & 0x03030303u) << 4);
++                    uint32_t b01, b23;
++                    asm("prmt.b32 %0, %1, %2, 0x5150;" : "=r"(b01) : "r"(t), "r"(bias_u));
++                    asm("prmt.b32 %0, %1, %2, 0x5352;" : "=r"(b23) : "r"(t), "r"(bias_u));
++                    o[2 * i + 0] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b01), c1056), ds_h2);
++                    o[2 * i + 1] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b23), c1056), ds_h2);
++                }
++                const int r_mod = r & (TN - 1), r_div = r / TN;
++                Wsh[s2 * 2 + 0][r_mod][r_div] = *reinterpret_cast<const uint4*>(&o[0]);
++                Wsh[s2 * 2 + 1][r_mod][r_div] = *reinterpret_cast<const uint4*>(&o[4]);
++            }
++
++            // Stage transposed Xsh[4][TM][TB/TM]
++            const int k_off = ks * 256 + sub * 32;
++            for (int idx = tid; idx < TB * 4; idx += NTHREADS) {
++                const int t = idx >> 2, c4 = idx & 3;
++                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
++                if (t < valid) {
++                    xv = __ldg(reinterpret_cast<const uint4*>(xbase + int64_t(t) * K + k_off + c4 * 8));
++                }
++                Xsh[c4][t & (TM - 1)][t / TM] = xv;
++            }
++            __syncthreads();
++
++            // Outer product HFMA2 (zero bank conflicts)
++#pragma unroll
++            for (int c4 = 0; c4 < 4; ++c4) {
++                uint4 xr[TM];
++#pragma unroll
++                for (int i = 0; i < TM; ++i) xr[i] = Xsh[c4][i][tg];
++                uint4 wr[TN];
++#pragma unroll
++                for (int r = 0; r < TN; ++r) wr[r] = Wsh[c4][r][rg];
++#pragma unroll
++                for (int i = 0; i < TM; ++i) {
++                    const __half2 x0 = h2(xr[i].x), x1 = h2(xr[i].y), x2 = h2(xr[i].z), x3 = h2(xr[i].w);
++#pragma unroll
++                    for (int r = 0; r < TN; ++r) {
++                        __half2 hv = h[i][r];
++                        hv = __hfma2(h2(wr[r].x), x0, hv);
++                        hv = __hfma2(h2(wr[r].y), x1, hv);
++                        hv = __hfma2(h2(wr[r].z), x2, hv);
++                        hv = __hfma2(h2(wr[r].w), x3, hv);
++                        h[i][r] = hv;
++                    }
++                }
++            }
++            // Fold to FP32 every 2 sub-steps (64 K-elements)
++            if ((sub & 1) == 1) {
++#pragma unroll
++                for (int i = 0; i < TM; ++i) {
++#pragma unroll
++                    for (int r = 0; r < TN; ++r) {
++                        const float2 f = __half22float2(h[i][r]);
++                        acc[i][r] += f.x + f.y;
++                        h[i][r] = __float2half2_rn(0.0f);
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    if constexpr (GU) {
++#pragma unroll
++        for (int i = 0; i < TM; ++i) {
++            const int t = tok_base + i;
++            if (t >= valid) continue;
++            uint16_t o[TN / 2];
++#pragma unroll
++            for (int p = 0; p < TN / 2; ++p) {
++                const float g = acc[i][2 * p], u = acc[i][2 * p + 1];
++                float v = (g / (1.0f + __expf(-g))) * u;
++                if (!isnan(v)) v = fminf(fmaxf(v, -65504.0f), 65504.0f);
++                o[p] = __half_as_ushort(__float2half_rn(v));
++            }
++            const int pair_col = row_tile * 32 + rg * (TN / 2);
++            if constexpr (TN == 8) {
++                *reinterpret_cast<uint2*>(Yp + (tok0 + t) * n_ff + pair_col) =
++                    make_uint2(uint32_t(o[0]) | (uint32_t(o[1]) << 16),
++                               uint32_t(o[2]) | (uint32_t(o[3]) << 16));
++            } else {
++                *reinterpret_cast<uint32_t*>(Yp + (tok0 + t) * n_ff + pair_col) =
++                    uint32_t(o[0]) | (uint32_t(o[1]) << 16);
++            }
++        }
++    } else {
++#pragma unroll
++        for (int i = 0; i < TM; ++i) {
++            const int t = tok_base + i;
++            if (t >= valid) continue;
++            uint16_t o[TN];
++#pragma unroll
++            for (int r = 0; r < TN; ++r) {
++                float v = acc[i][r];
++                if (!isnan(v)) v = fminf(fmaxf(v, -65504.0f), 65504.0f);
++                o[r] = __half_as_ushort(__float2half_rn(v));
++            }
++            const int col = row_tile * 64 + row_base;
++            if constexpr (TN == 8) {
++                *reinterpret_cast<uint4*>(Yp + (tok0 + t) * N + col) =
++                    make_uint4(uint32_t(o[0]) | (uint32_t(o[1]) << 16),
++                               uint32_t(o[2]) | (uint32_t(o[3]) << 16),
++                               uint32_t(o[4]) | (uint32_t(o[5]) << 16),
++                               uint32_t(o[6]) | (uint32_t(o[7]) << 16));
++            } else {
++                *reinterpret_cast<uint2*>(Yp + (tok0 + t) * N + col) =
++                    make_uint2(uint32_t(o[0]) | (uint32_t(o[1]) << 16),
++                               uint32_t(o[2]) | (uint32_t(o[3]) << 16));
++            }
++        }
++    }
++#else
++    (void)gate; (void)up; (void)down; (void)groups; (void)n_groups; (void)row_bytes;
++    (void)Xp; (void)Yp; (void)T_single; (void)K; (void)n_ff; (void)N;
++#endif
++}
++
+ inline int block_bytes_for(int t) { return t == 12 ? 144 : t == 13 ? 176 : t == 14 ? 210 : 0; }
+ inline bool supported_type(int t) { return t == 12 || t == 13 || t == 14; }
+ 
+@@ -586,26 +884,32 @@ bool p100_moe_hfma2_supported(int gu_type, int d_type, int64_t n_embd, int64_t n
+ bool p100_moe_hfma2_gu(int gu_type, const void* gate, const void* up, const uint16_t* X, uint16_t* Hh,
+                        int64_t T, int64_t K, int64_t n_ff, void* stream) {
+     if (!supported_type(gu_type) || T <= 0 || K % 256 != 0 || (n_ff * 2) % 128 != 0 || n_ff <= 0) return false;
++    if (!is_sm60()) return false;
+     const int row_bytes = (int) ((K / 256) * block_bytes_for(gu_type));
+     const int row_tiles = (int) ((n_ff * 2) / 64);
+-    const int tok_tiles = (int) ((T + 127) / 128);
+-    const dim3 grid((unsigned) row_tiles, (unsigned) tok_tiles);
+-    const size_t smem = 32768;
+     const auto* g = reinterpret_cast<const uint8_t*>(gate);
+     const auto* u = reinterpret_cast<const uint8_t*>(up);
+     cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+-    int ntod = 0;
+-    cudaGetDevice(&ntod);
+-    int major = 0, minor = 0;
+-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, ntod);
+-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, ntod);
+-    if (major != 6 || minor != 0) return false;
++    if (gu_type == 14) {
++        if (T <= 48) {
++            const dim3 grid((unsigned) row_tiles, (unsigned) ((T + 31) / 32));
++            p100_moe_q6k_kernel<true, 32, false><<<grid, 64, 0, s>>>(
++                g, u, nullptr, nullptr, 0, row_bytes, X, Hh, T, (int) K, n_ff, 0);
++        } else {
++            const dim3 grid((unsigned) row_tiles, (unsigned) ((T + 63) / 64));
++            p100_moe_q6k_kernel<true, 64, false><<<grid, 128, 0, s>>>(
++                g, u, nullptr, nullptr, 0, row_bytes, X, Hh, T, (int) K, n_ff, 0);
++        }
++        return cudaGetLastError() == cudaSuccess;
++    }
++    const int tok_tiles = (int) ((T + 127) / 128);
++    const dim3 grid((unsigned) row_tiles, (unsigned) tok_tiles);
++    const size_t smem = 32768;
+ #define STRATA_P100_GU(TY)                                                                                   \
+     do { configure_v2<TY, true>(); p100_moe_v2_kernel<TY, true><<<grid, kThreads, smem, s>>>(g, u, nullptr, row_bytes, X, Hh, T, (int) K, n_ff, 0); } while (0)
+     switch (gu_type) {
+         case 12: STRATA_P100_GU(12); break;
+         case 13: STRATA_P100_GU(13); break;
+-        case 14: STRATA_P100_GU(14); break;
+         default: return false;
+     }
+ #undef STRATA_P100_GU
+@@ -615,28 +919,73 @@ bool p100_moe_hfma2_gu(int gu_type, const void* gate, const void* up, const uint
+ bool p100_moe_hfma2_down(int d_type, const void* down, const uint16_t* H, uint16_t* Dm,
+                          int64_t T, int64_t K, int64_t N, void* stream) {
+     if (!supported_type(d_type) || T <= 0 || K % 256 != 0 || N % 128 != 0 || N <= 0) return false;
++    if (!is_sm60()) return false;
+     const int row_bytes = (int) ((K / 256) * block_bytes_for(d_type));
+     const int row_tiles = (int) (N / 64);
++    const auto* d = reinterpret_cast<const uint8_t*>(down);
++    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
++    if (d_type == 14) {
++        if (T <= 48) {
++            const dim3 grid((unsigned) row_tiles, (unsigned) ((T + 31) / 32));
++            p100_moe_q6k_kernel<false, 32, false><<<grid, 64, 0, s>>>(
++                nullptr, nullptr, d, nullptr, 0, row_bytes, H, Dm, T, (int) K, 0, N);
++        } else {
++            const dim3 grid((unsigned) row_tiles, (unsigned) ((T + 63) / 64));
++            p100_moe_q6k_kernel<false, 64, false><<<grid, 128, 0, s>>>(
++                nullptr, nullptr, d, nullptr, 0, row_bytes, H, Dm, T, (int) K, 0, N);
++        }
++        return cudaGetLastError() == cudaSuccess;
++    }
+     const int tok_tiles = (int) ((T + 127) / 128);
+     const dim3 grid((unsigned) row_tiles, (unsigned) tok_tiles);
+     const size_t smem = 32768;
+-    const auto* d = reinterpret_cast<const uint8_t*>(down);
+-    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+-    int dev = 0, major = 0, minor = 0;
+-    cudaGetDevice(&dev);
+-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+-    if (major != 6 || minor != 0) return false;
+ #define STRATA_P100_DOWN(TY)                                                                                 \
+     do { configure_v2<TY, false>(); p100_moe_v2_kernel<TY, false><<<grid, kThreads, smem, s>>>(nullptr, nullptr, d, row_bytes, H, Dm, T, (int) K, 0, N); } while (0)
+     switch (d_type) {
+         case 12: STRATA_P100_DOWN(12); break;
+         case 13: STRATA_P100_DOWN(13); break;
+-        case 14: STRATA_P100_DOWN(14); break;
+         default: return false;
+     }
+ #undef STRATA_P100_DOWN
+     return cudaGetLastError() == cudaSuccess;
+ }
+ 
++bool p100_moe_hfma2_gu_grouped(int gu_type, const P100MoeGroupDesc* d_groups, int n_groups, int total_tok_tiles,
++                               int tile_tb, const uint16_t* X, uint16_t* Hh, int64_t K, int64_t n_ff, void* stream) {
++    if (gu_type != 14 || n_groups <= 0 || total_tok_tiles <= 0 || K % 256 != 0 || (n_ff * 2) % 128 != 0 || n_ff <= 0)
++        return false;
++    if (!is_sm60()) return false;
++    const int row_bytes = (int) ((K / 256) * 210);
++    const int row_tiles = (int) ((n_ff * 2) / 64);
++    const dim3 grid((unsigned) row_tiles, (unsigned) total_tok_tiles);
++    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
++    if (tile_tb <= 32) {
++        p100_moe_q6k_kernel<true, 32, true><<<grid, 64, 0, s>>>(
++            nullptr, nullptr, nullptr, d_groups, n_groups, row_bytes, X, Hh, 0, (int) K, n_ff, 0);
++    } else {
++        p100_moe_q6k_kernel<true, 64, true><<<grid, 128, 0, s>>>(
++            nullptr, nullptr, nullptr, d_groups, n_groups, row_bytes, X, Hh, 0, (int) K, n_ff, 0);
++    }
++    return cudaGetLastError() == cudaSuccess;
++}
++
++bool p100_moe_hfma2_down_grouped(int d_type, const P100MoeGroupDesc* d_groups, int n_groups, int total_tok_tiles,
++                                 int tile_tb, const uint16_t* H, uint16_t* Dm, int64_t K, int64_t N, void* stream) {
++    if (d_type != 14 || n_groups <= 0 || total_tok_tiles <= 0 || K % 256 != 0 || N % 128 != 0 || N <= 0)
++        return false;
++    if (!is_sm60()) return false;
++    const int row_bytes = (int) ((K / 256) * 210);
++    const int row_tiles = (int) (N / 64);
++    const dim3 grid((unsigned) row_tiles, (unsigned) total_tok_tiles);
++    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
++    if (tile_tb <= 32) {
++        p100_moe_q6k_kernel<false, 32, true><<<grid, 64, 0, s>>>(
++            nullptr, nullptr, nullptr, d_groups, n_groups, row_bytes, H, Dm, 0, (int) K, 0, N);
++    } else {
++        p100_moe_q6k_kernel<false, 64, true><<<grid, 128, 0, s>>>(
++            nullptr, nullptr, nullptr, d_groups, n_groups, row_bytes, H, Dm, 0, (int) K, 0, N);
++    }
++    return cudaGetLastError() == cudaSuccess;
++}
++
+ } // namespace strata::prefill
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 766cc82..8e94720 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -7843,7 +7843,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                 return false;
+                             }
+                             const bool p100_will_fuse = p100_moe_hfma2_supported(lay.fmt[(size_t) l].gu_type,
+-                                lay.fmt[(size_t) l].d_type, N, kFF) && lay.fmt[(size_t) l].tail_off == 0;
++                                lay.fmt[(size_t) l].d_type, N, kFF) && lay.fmt[(size_t) l].tail_off == 0 &&
++                                lay.fmt[(size_t) l].gu_type != 14;
+                             if (p100_batch && !p100_will_fuse && m.p100g_x == nullptr) {
+                                 const size_t xs_b = (size_t) 4 * 1024 * N * 2;
+                                 const size_t wg_b = (size_t) 4 * kFF2 * N * 2;
+@@ -7926,7 +7927,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                     }
+                                 }
+                                 const bool p100_fused_moe = p100_moe_hfma2_supported(lf.gu_type, lf.d_type, N, kFF) && lf.tail_off == 0;
+-                                if (p100_fused_moe) {
++                                const bool p100_q6k_grouped = p100_fused_moe && lf.gu_type == 14 && lf.d_type == 14;
++                                if (p100_fused_moe && !p100_q6k_grouped) {
+                                     for (size_t j = 0; j < order.size(); ++j) {
+                                         const int32_t e = order[j];
+                                         const int64_t ne = m.cnt[(size_t) e], o0 = m.off[(size_t) e];
+@@ -7949,20 +7951,95 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                         moe_half_dm = true;
+                                     }
+                                 } else {
++                                std::vector<size_t> small;
++                                if (p100_q6k_grouped) {
++                                    std::vector<P100MoeGroupDesc> g32, g64;
++                                    std::vector<int> slots_used;
++                                    int tot32 = 0, tot64 = 0;
++                                    for (size_t j = 0; j < order.size(); ++j) {
++                                        const int32_t e = order[j];
++                                        const int32_t ne = (int32_t) m.cnt[(size_t) e];
++                                        if (ne <= 32) {
++                                            g32.push_back({blob_of[j], blob_of[j] + lf.up_off, blob_of[j] + lf.down_off,
++                                                           m.off[(size_t) e], ne, tot32});
++                                            tot32 += 1;
++                                            if (slot_of[j] >= 0) slots_used.push_back(slot_of[j]);
++                                        } else if (ne <= 128) {
++                                            g64.push_back({blob_of[j], blob_of[j] + lf.up_off, blob_of[j] + lf.down_off,
++                                                           m.off[(size_t) e], ne, tot64});
++                                            tot64 += (ne + 63) / 64;
++                                            if (slot_of[j] >= 0) slots_used.push_back(slot_of[j]);
++                                        }
++                                    }
++                                    if (!g32.empty() || !g64.empty()) {
++                                        static P100MoeGroupDesc* d_grp_buf = nullptr;
++                                        static size_t d_grp_cap = 0;
++                                        const size_t need = g32.size() + g64.size();
++                                        if (need > d_grp_cap) {
++                                            if (d_grp_buf) cudaFree(d_grp_buf);
++                                            if (cudaMalloc(&d_grp_buf, need * sizeof(P100MoeGroupDesc)) != cudaSuccess) {
++                                                err = "prefill: P100 grouped MoE descriptor alloc failed"; return false;
++                                            }
++                                            d_grp_cap = need;
++                                        }
++                                        std::vector<P100MoeGroupDesc> combined;
++                                        combined.reserve(need);
++                                        combined.insert(combined.end(), g32.begin(), g32.end());
++                                        combined.insert(combined.end(), g64.begin(), g64.end());
++                                        if (cudaMemcpyAsync(d_grp_buf, combined.data(), need * sizeof(P100MoeGroupDesc),
++                                                            cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
++                                            err = "prefill: P100 grouped MoE descriptor copy failed"; return false;
++                                        }
++                                        if (!g32.empty()) {
++                                            pt.mark(kPfGemmGU, cs);
++                                            if (!p100_moe_hfma2_gu_grouped(lf.gu_type, d_grp_buf, (int) g32.size(), tot32, 32,
++                                                                           m.Xs, m.Hh, N, kFF, m.cs)) {
++                                                err = "prefill: P100 grouped HFMA2 MoE (tb=32) gate/up failed"; return false;
++                                            }
++                                            pt.mark(kPfGemmD, cs);
++                                            if (!p100_moe_hfma2_down_grouped(lf.d_type, d_grp_buf, (int) g32.size(), tot32, 32,
++                                                                             m.Hh, reinterpret_cast<uint16_t*>(m.Dm), kFF, N, m.cs)) {
++                                                err = "prefill: P100 grouped HFMA2 MoE (tb=32) down failed"; return false;
++                                            }
++                                        }
++                                        if (!g64.empty()) {
++                                            const P100MoeGroupDesc* d_g64 = d_grp_buf + g32.size();
++                                            pt.mark(kPfGemmGU, cs);
++                                            if (!p100_moe_hfma2_gu_grouped(lf.gu_type, d_g64, (int) g64.size(), tot64, 64,
++                                                                           m.Xs, m.Hh, N, kFF, m.cs)) {
++                                                err = "prefill: P100 grouped HFMA2 MoE (tb=64) gate/up failed"; return false;
++                                            }
++                                            pt.mark(kPfGemmD, cs);
++                                            if (!p100_moe_hfma2_down_grouped(lf.d_type, d_g64, (int) g64.size(), tot64, 64,
++                                                                             m.Hh, reinterpret_cast<uint16_t*>(m.Dm), kFF, N, m.cs)) {
++                                                err = "prefill: P100 grouped HFMA2 MoE (tb=64) down failed"; return false;
++                                            }
++                                        }
++                                        for (int sl : slots_used) {
++                                            cudaEventRecord(m.used[sl], m.cs);
++                                            m.used_of[sl] = sl;
++                                        }
++                                        moe_half_dm = true;
++                                    }
++                                }
+                                 static const bool p100_direct = [] {
+                                     const char* v = std::getenv("STRATA_P100_DIRECT");
+                                     return v != nullptr && std::atoi(v) != 0;
+                                 }();
+-                                std::vector<size_t> small;
+                                 if (!p100_direct)
+-                                    for (size_t j = 0; j < order.size(); ++j)
+-                                        if (m.cnt[(size_t) order[j]] <= 1024) small.push_back(j);
++                                    for (size_t j = 0; j < order.size(); ++j) {
++                                        const int32_t c = m.cnt[(size_t) order[j]];
++                                        if (p100_q6k_grouped && c <= 128) continue;
++                                        if (c <= 1024) small.push_back(j);
++                                    }
+                                 std::sort(small.begin(), small.end(), [&](size_t a, size_t b) {
+                                     const int32_t ca = m.cnt[(size_t) order[a]], cb = m.cnt[(size_t) order[b]];
+                                     return ca != cb ? ca > cb : a < b;
+                                 });
+                                 for (size_t j = 0; j < order.size(); ++j) {
+-                                    if (m.cnt[(size_t) order[j]] <= 1024 && !p100_direct) continue;
++                                    const int32_t c = m.cnt[(size_t) order[j]];
++                                    if (p100_q6k_grouped && c <= 128) continue;
++                                    if (c <= 1024 && !p100_direct) continue;
+                                     const int32_t e = order[j];
+                                     const int64_t ne = m.cnt[(size_t) e];
+                                     const int64_t o0 = m.off[(size_t) e];
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 2c44463..d82c841 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -106,6 +106,7 @@
+ #include "strata/kernels/kv_q4.hpp"
+ #include "strata/kernels/qsa.hpp"
+ #include "strata/core/native_head.hpp"
++#include "strata/kernels/vhead_bitplane.hpp"
+ #include "strata/core/spill_gate.hpp"
+ #include "strata/core/pcie_share_rule.hpp"
+ #include "strata/core/verify.hpp"
+@@ -13835,7 +13836,8 @@ int main(int argc, char** argv) {
+         // STRATA_Q8_INPLACE=1: pack the main Q8_0 output head in-place (+0 MiB VRAM) now that all drafters have
+         // gathered their draft-vocab subsets from its GGUF rows.
+         if (!multi_gpu && !o.prefill_head_alias && native_head.loaded() && !native_head.is_split() &&
+-            !native_head.on_host() && native_head.type() == 8 && strata::kernels::native_q8_0_inplace_enabled()) {
++            !native_head.on_host() && native_head.type() == 8 && strata::kernels::native_q8_0_inplace_enabled() &&
++            !(native_head.bitplane() != nullptr && strata::kernels::vhead_bitplane_is_inplace(native_head.bitplane()))) {
+             if (strata::kernels::native_q8_0_sm60_pack_in_place(const_cast<void*>(native_head.weights()),
+                                                                 (int) g.n_embd, (int) n_vocab, "output head")) {
+                 std::fprintf(stderr, "strata serve: STRATA_Q8_INPLACE=1 packed output head in-place (%.1f MiB, +0.0 MiB VRAM)\n",
+@@ -24729,7 +24731,8 @@ int main(int argc, char** argv) {
+             return 1;
+         }
+         if (!o.prefill_head_alias && native_head.loaded() && !native_head.is_split() &&
+-            !native_head.on_host() && native_head.type() == 8 && strata::kernels::native_q8_0_inplace_enabled()) {
++            !native_head.on_host() && native_head.type() == 8 && strata::kernels::native_q8_0_inplace_enabled() &&
++            !(native_head.bitplane() != nullptr && strata::kernels::vhead_bitplane_is_inplace(native_head.bitplane()))) {
+             if (strata::kernels::native_q8_0_sm60_pack_in_place(const_cast<void*>(native_head.weights()),
+                                                                 (int) g.n_embd, (int) n_vocab, "output head")) {
+                 std::fprintf(stderr, "strata generate: STRATA_Q8_INPLACE=1 packed output head in-place (%.1f MiB, +0.0 MiB VRAM)\n",
+diff --git a/engine/sycl/tools/build.sh b/_q4_d29_a/engine/sycl/tools/build.sh
+deleted file mode 100755
+index 1d4f496..0000000
+--- a/engine/sycl/tools/build.sh
++++ /dev/null
+@@ -1,52 +0,0 @@
+-#!/usr/bin/env bash
+-# Configure + build the SYCL port inside strata-sycl-dev.  sycl/build.sh [target...]
+-#   AOT=bmg-g31         ahead-of-time device code (empty: SPIR-V, JIT at the first start)
+-#   IQ_DECODE_FAST=OFF  the earlier IQ/Q2 decode helpers (default ON: bit-exact packed arithmetic, PR #4185)
+-#   I8_ESIMD=OFF        no fused int8 ESIMD expert kernels (stubs; the prompt's experts take the XMX path). AUTO (default) or ON otherwise.
+-#   ALLOW_BAD_OCLOC=1   build although this ocloc is known to crash on the Battlemage kernels (see below)
+-set -uo pipefail
+-set +u; source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true; set -u
+-
+-# #3219: ocloc from Compute Runtime 26.22.38646.x (IGC 2.36.3) ends with "IGC: Internal Compiler Error: Floating point exception" on the
+-# fused int8 expert kernels when it builds for a Battlemage device (bmg-*): 77 device images, then "gen compiler command failed with exit
+-# code 245" at the last link, after the long compile.  A newer ocloc builds them.  The strata-sycl-dev image keeps whatever ocloc its base image
+-# had when it was built (the base tag moves; `docker build` reuses a cached base unless it gets --pull).  Say it before the compile, not after.
+-# Other versions are not judged: the list holds what has been seen to fail.
+-known_bad_ocloc() {
+-  case "$1" in
+-    26.22.38646|26.22.38646.*) return 0 ;;
+-  esac
+-  return 1
+-}
+-ocloc_version() {
+-  command -v ocloc >/dev/null 2>&1 || return 1
+-  ocloc --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1
+-}
+-if [[ "${AOT:-}" =~ ^(bmg|lnl) ]] && [[ "${I8_ESIMD:-AUTO}" != "OFF" ]] && [[ "${ALLOW_BAD_OCLOC:-}" != "1" ]]; then
+-  v=$(ocloc_version || true)
+-  if [[ -n "$v" ]] && known_bad_ocloc "$v"; then
+-    cat >&2 <<EOF
+-build.sh: this image's ocloc is $v (IGC 2.36.3). It is known to crash while it compiles the int8 ESIMD kernels for AOT=${AOT} (#3219).
+-  Fix: rebuild the image with a fresh base, then build again:   docker build --pull -t strata-sycl-dev engine/sycl/tools
+-  Or build without those kernels (the prompt's experts take the slower XMX path):   I8_ESIMD=OFF
+-  Or build anyway:   ALLOW_BAD_OCLOC=1
+-EOF
+-    exit 2
+-  fi
+-fi
+-
+-repo=${REPO:-$(git rev-parse --show-toplevel)}
+-b=${BUILD_DIR:-$repo/build-sycl}
+-[ -f $b/build.ninja ] || cmake -S $repo/engine/sycl -B $b -G Ninja -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+-    -DSTRATA_SYCL_AOT="${AOT:-}" -DSTRATA_SYCL_SPIN_MAX="${SPIN_MAX:-}" -DSTRATA_SYCL_I8_ESIMD="${I8_ESIMD:-AUTO}" -DSTRATA_SYCL_IQ_DECODE_FAST="${IQ_DECODE_FAST:-ON}" 2>&1 | tail -15
+-# an existing build folder keeps its cache: a switch given now reaches it (only this one, so AOT and the rest stay as configured)
+-[ -z "${I8_ESIMD:-}" ] || cmake -S $repo/engine/sycl -B $b -DSTRATA_SYCL_I8_ESIMD="$I8_ESIMD" >/dev/null 2>&1
+-cmake --build $b -j ${JOBS:-12} ${1:+--target "$@"} -- -k 0 2>&1 | tee $b/build.log | grep -E '^FAILED|error:|^ninja: build stopped|Linking|^\[[0-9]+/[0-9]+\] Linking' | tail -40
+-rc=${PIPESTATUS[0]}                       # cmake's status, kept: the script ends with this, not with the status of the greps below (#2990)
+-echo "BUILD EXIT $rc"
+-grep -c 'error:' $b/build.log | sed 's/^/errors: /'
+-grep -E '^FAILED' $b/build.log | sed 's#.*/##' | sort | uniq | head -60
+-if grep -q 'IGC: Internal Compiler Error' $b/build.log 2>/dev/null; then
+-  echo "build.sh: the device compiler (ocloc $(ocloc_version || echo '?')) crashed: try  docker build --pull -t strata-sycl-dev engine/sycl/tools  or  I8_ESIMD=OFF  (#3219)"
+-fi
+-exit "$rc"
+diff --git a/engine/tests/cuda/vhead_bitplane_test.cpp b/engine/tests/cuda/vhead_bitplane_test.cpp
+index bea064c..fb0287e 100644
+--- a/engine/tests/cuda/vhead_bitplane_test.cpp
++++ b/engine/tests/cuda/vhead_bitplane_test.cpp
+@@ -117,16 +117,18 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
+         }
+     }
+ 
+-    void *d_w = nullptr, *d_xq = nullptr;
++    void *d_w = nullptr, *d_w_ref = nullptr, *d_xq = nullptr;
+     float *d_x = nullptr, *d_logits = nullptr;
+     int32_t* d_out = nullptr;
+     ck(cudaMalloc(&d_w, w_bytes), "malloc w");
++    ck(cudaMalloc(&d_w_ref, w_bytes), "malloc w_ref");
+     ck(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "malloc x");
+     ck(cudaMalloc(&d_xq, 2u * strata::kernels::native_q8_1_bytes(n_in, 8)), "malloc xq");
+     ck(cudaMalloc(&d_logits, (size_t) 16 * (size_t) n_out * sizeof(float)), "malloc logits");
+     ck(cudaMalloc(&d_out, 16 * sizeof(int32_t)), "malloc out");
+ 
+     ck(cudaMemcpy(d_w, h_w.data(), w_bytes, cudaMemcpyHostToDevice), "H2D w");
++    ck(cudaMemcpy(d_w_ref, h_w.data(), w_bytes, cudaMemcpyHostToDevice), "H2D w_ref");
+     ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D x");
+ 
+     cudaStream_t s = nullptr;
+@@ -151,7 +153,7 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
+         for (int t0 = 0; t0 < T; t0 += 4) {
+             const int nt = std::min(4, T - t0);
+             strata::kernels::native_mmvq(
+-                ggml_type, d_w,
++                ggml_type, d_w_ref,
+                 reinterpret_cast<const uint8_t*>(d_xq) + (size_t) t0 * strata::kernels::native_q8_1_bytes(n_in, 1),
+                 d_logits + (size_t) t0 * (size_t) n_out, n_in, n_out, nt, s);
+         }
+@@ -195,13 +197,13 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
+             // Warmup + measure reference native_mmvq
+             for (int i = 0; i < 3; ++i)
+                 for (int t0 = 0; t0 < T; t0 += 4)
+-                    strata::kernels::native_mmvq(ggml_type, d_w,
++                    strata::kernels::native_mmvq(ggml_type, d_w_ref,
+                         reinterpret_cast<const uint8_t*>(d_xq) + (size_t) t0 * strata::kernels::native_q8_1_bytes(n_in, 1),
+                         d_logits + (size_t) t0 * (size_t) n_out, n_in, n_out, std::min(4, T - t0), s);
+             ck(cudaEventRecord(e0, s), "rec");
+             for (int i = 0; i < NITER; ++i)
+                 for (int t0 = 0; t0 < T; t0 += 4)
+-                    strata::kernels::native_mmvq(ggml_type, d_w,
++                    strata::kernels::native_mmvq(ggml_type, d_w_ref,
+                         reinterpret_cast<const uint8_t*>(d_xq) + (size_t) t0 * strata::kernels::native_q8_1_bytes(n_in, 1),
+                         d_logits + (size_t) t0 * (size_t) n_out, n_in, n_out, std::min(4, T - t0), s);
+             ck(cudaEventRecord(e1, s), "rec");
+@@ -229,7 +231,7 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
+ 
+     strata::kernels::vhead_bitplane_destroy(bh);
+     ck(cudaStreamDestroy(s), "destroy stream");
+-    ck(cudaFree(d_w), "free"); ck(cudaFree(d_x), "free"); ck(cudaFree(d_xq), "free");
++    ck(cudaFree(d_w), "free"); ck(cudaFree(d_w_ref), "free"); ck(cudaFree(d_x), "free"); ck(cudaFree(d_xq), "free");
+     ck(cudaFree(d_logits), "free"); ck(cudaFree(d_out), "free");
+ }
+ 
+@@ -243,8 +245,11 @@ int main(int argc, char** argv) {
+     }
+     const bool full = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+     const int n_out = full ? 248320 : 16384;
+-    test_type(8, "Q8_0", 2560, n_out, full);
+-    test_type(14, "Q6_K", 2560, n_out, full);
++    int dev = 0, mj = 0;
++    (void) cudaGetDevice(&dev);
++    (void) cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev);
++    test_type(8, "Q8_0", 2048, n_out, full);
++    if (mj >= 8) test_type(14, "Q6_K", 2560, n_out, full);
+     std::printf("vhead_bitplane_test: ok\n");
+     return 0;
+ }

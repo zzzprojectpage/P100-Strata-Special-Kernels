@@ -432,6 +432,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             std::vector<uint16_t> flat_img_bf16;
             size_t total_img_tokens = 0;
             int expected_n_embd = 0;
+            bool img_has_break_rows = false;
             if (is_geni) {
                 std::FILE* ef = std::fopen(emb_path.c_str(), "rb");
                 if (!ef) {
@@ -450,7 +451,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         break;
                     }
                     const int n_tok = hdr[1];
+                    const int nx = hdr[2];
+                    const int ny = hdr[3];
                     const int n_emb = hdr[4];
+                    if (ny > 1 && nx > 0 && n_tok == nx * ny + (ny - 1)) {
+                        img_has_break_rows = true;
+                    }
                     if (expected_n_embd == 0) expected_n_embd = n_emb;
                     if (n_emb != expected_n_embd) {
                         emb_ok = false;
@@ -486,14 +492,22 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 continue;
             }
 
+            // Pixtral mtmd emits nx*ny + (ny-1) rows where each non-final grid row ends
+            // with v.token_embd.img_break. Consume those rows on both [IMG] (10) and
+            // [IMG_BREAK] (12) so 2D rows stay aligned and the whole image prefills in
+            // one batched forward_embeddings_bf16 call (matching nc_http_server.hpp).
+            auto is_img_token = [&](int id) -> bool {
+                return id == TekkenTokenizer::ID_IMG ||
+                       (img_has_break_rows && id == TekkenTokenizer::ID_IMG_BREAK);
+            };
+
             std::vector<int> match_ids;
             const int* reuse_ids = ids.data();
             if (is_geni) {
-                constexpr int kIdImg = 10;
                 match_ids = ids;
                 size_t tag_img_row = 0;
                 for (size_t mi = 0; mi < match_ids.size(); ++mi) {
-                    if (match_ids[mi] == kIdImg) {
+                    if (is_img_token(match_ids[mi])) {
                         if (tag_img_row < total_img_tokens) {
                             match_ids[mi] = nc_img_token_tag(
                                 flat_img_bf16.data() + tag_img_row * (size_t)expected_n_embd,
@@ -529,9 +543,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             size_t img_row = 0;
             if (is_geni) {
-                constexpr int kIdImg = 10;
                 for (int ri = 0; ri < reused; ++ri) {
-                    if (ids[(size_t)ri] == kIdImg) ++img_row;
+                    if (is_img_token(ids[(size_t)ri])) ++img_row;
                 }
             }
 
@@ -546,11 +559,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 int chunk = std::min(delta - off, step_chunk);
                 bool run_img = false;
                 if (is_geni) {
-                    constexpr int kIdImg = 10;
-                    run_img = (ids[(size_t)(reused + off)] == kIdImg);
+                    run_img = is_img_token(ids[(size_t)(reused + off)]);
                     int run_len = 0;
                     while (run_len < chunk &&
-                           (ids[(size_t)(reused + off + run_len)] == kIdImg) == run_img) {
+                           is_img_token(ids[(size_t)(reused + off + run_len)]) == run_img) {
                         ++run_len;
                     }
                     chunk = run_len;
