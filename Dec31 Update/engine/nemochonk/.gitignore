@@ -1,0 +1,31 @@
+# Build artifacts
+build/
+build-*/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.pyc
+
+# Model weights, caches, and private profiles
+*.gguf
+*.safetensors
+*.bin
+*.eprof
+*.ncpark
+*.ncb*
+img-cache/
+kv-spill/
+
+# Local environment overrides & logs
+*.env
+.env.*
+!.env.example
+!*.env.example
+*.log
+*.jsonl
+*.tmp
+.DS_Store
