@@ -216,7 +216,27 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     return base_mib + (int64_t) extra_mib;
 }
 
+namespace {
+    // #OOMFIX-20261230: the single MtpDrafter of the process (one per engine); the Verifier's window-graph
+    // instantiate OOM last resort reaches it through the registered evictor below.
+    MtpDrafter* g_mtp_self = nullptr;
+    int (*g_mtp_oom_evictor)() = nullptr;
+}
+
+void mtp_set_oom_evictor(int (*fn)()) { g_mtp_oom_evictor = fn; }
+
+int mtp_run_oom_evictor() { return g_mtp_oom_evictor != nullptr ? g_mtp_oom_evictor() : 0; }
+
+MtpDrafter::MtpDrafter() {
+    g_mtp_self = this;
+    mtp_set_oom_evictor([]() -> int { return g_mtp_self != nullptr ? g_mtp_self->evict_graphs_oom() : 0; });
+}
+
+int MtpDrafter::evict_graphs_oom() { return evict_all_graphs(cs_); }
+
 MtpDrafter::~MtpDrafter() {
+    mtp_set_oom_evictor(nullptr);
+    g_mtp_self = nullptr;
     if (cs_) cudaStreamSynchronize(cs_);
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
@@ -1719,8 +1739,27 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     return true;
 }
 
-namespace {
-bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
+// #OOMFIX-20261230: free every cached MTP graph so a new capture can instantiate (verify.cpp's #997 pattern: the
+// graphs are captured again when used).  The stream is synced first: an exec in flight must not be destroyed.
+// The batch-slot graphs (bm_graphs_) are left alone: they belong to the batch path's own LRU cache.
+int MtpDrafter::evict_all_graphs(cudaStream_t cs) {
+    if (cudaStreamSynchronize(cs) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
+    int freed = 0;
+    auto kill = [&freed](cudaGraphExec_t& e) {
+        if (e != nullptr) { cudaGraphExecDestroy(e); e = nullptr; ++freed; }
+    };
+    for (int t = 0; t < 9; ++t) {
+        kill(prefill_exec_[t]);
+        kill(prefill_dev_exec_[t]);
+        kill(round_exec_[t]);
+        kill(round_exec_c_[t]);
+        kill(step_exec_[t]);
+        kill(step_exec_c_[t]);
+    }
+    return freed;
+}
+
+bool MtpDrafter::finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
     if (!ok) {
@@ -1728,9 +1767,31 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
         return false;
     }
     cudaGraphExec_t got = nullptr;   // (a failed instantiate leaves nothing in the member)
-    const cudaError_t ie = ce != cudaSuccess ? ce : cudaGraphInstantiate(&got, graph, 0);
+    cudaError_t ie = ce != cudaSuccess ? ce : cudaGraphInstantiate(&got, graph, 0);
+    // #OOMFIX-20261230 (verify.cpp's #997 pattern): the card can be full when first use captures this graph —
+    // free the cached MTP graphs (they are captured again when used) until it fits
+    if (ie == cudaErrorMemoryAllocation && !chain_live_) {
+        (void) cudaGetLastError();
+        const int freed = evict_all_graphs(cs);
+        if (freed > 0) {
+            std::fprintf(stderr, "strata mtp: no VRAM for the %s graph: freed %d cached MTP graphs (they are captured "
+                                 "again when used)\n", what, freed);
+            ie = cudaGraphInstantiate(&got, graph, 0);
+        }
+    }
     if (ie != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
+        if (ie == cudaErrorMemoryAllocation) {
+            // #OOMFIX-20261230: nothing left to free: stop drafting for this session instead of failing the request —
+            // the decode continues without MTP (the verifier still guards the output; a restart tries again)
+            draft_off_ = true;
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata mtp: %s capture: out of memory with no graph left to free: MTP drafting is "
+                                 "OFF for this session (decode continues without drafts; restart the engine to try "
+                                 "again)\n", what);
+            err.clear();
+            return false;
+        }
         err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ie);   // the status that failed
         return false;
     }
@@ -1742,7 +1803,6 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
     if (cudaGraphUpload(exec, cs) != cudaSuccess || cudaStreamSynchronize(cs) != cudaSuccess) (void) cudaGetLastError();
     return true;
 }
-}  // namespace
 
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (prefill_exec_[T]) return true;
@@ -1912,6 +1972,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
     return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
 #endif
+    if (draft_off_) return true;   // #OOMFIX-20261230: a capture ran out of VRAM: the prompt's draft K/V is skipped (drafting is off)
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
@@ -1963,7 +2024,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         for (int64_t c = 0; c < n; c += max_t_) {
             const int T = (int) std::min<int64_t>(max_t_, n - c);
             if (cell0 + c + T <= first_needed) continue;
-            if (!capture_prefill_dev(T, err)) return false;
+            if (!capture_prefill_dev(T, err)) { if (draft_off_) return true; return false; }   // #OOMFIX-20261230: degraded, not fatal
             if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
@@ -1989,7 +2050,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     for (int64_t c = 0; c < n; c += max_t_) {
         const int T = (int) std::min<int64_t>(max_t_, n - c);
         if (cell0 + c + T <= first_needed) continue;
-        if (!capture_prefill(T, err)) return false;
+        if (!capture_prefill(T, err)) { if (draft_off_) return true; return false; }   // #OOMFIX-20261230: degraded, not fatal
         for (int t = 0; t < T; ++t) {
             const int64_t cell = cell0 + c + t;
             h_tok_[t] = next_tokens[c + t];
@@ -2047,6 +2108,7 @@ DraftTiming g_dt;
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
+    if (draft_off_) return true;   // #OOMFIX-20261230: a capture ran out of VRAM: no more drafts this session (the decode continues)
     if (!decode_ready(err)) return false;   // the steps read the 512 experts (record_rest)
 #if defined(STRATA_GPU_METAL)
     {
@@ -2070,12 +2132,19 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
-    if (!capture_round(T, cp, err)) return false;
+    if (!capture_round(T, cp, err)) { if (draft_off_) return true; return false; }   // #OOMFIX-20261230: degraded, not fatal
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
     const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
     for (int j = 1; j < max_steps; ++j)
-        if (!capture_step(j, cp, err)) return false;
+        if (!capture_step(j, cp, err)) { if (draft_off_) return true; return false; }   // #OOMFIX-20261230: degraded, not fatal
+    // #OOMFIX-20261231: a retry-after-evict inside a capture's OOM path frees every cached MTP exec (round included),
+    // and only the current graph is re-instantiated afterwards — so any capture done before the eviction is null at
+    // launch time and cudaGraphLaunch answers "invalid argument" (the error seen after "freed N cached MTP graphs").
+    // Re-run the captures once: they early-return when live, so this is a no-op unless something was evicted.
+    if (!capture_round(T, cp, err)) { if (draft_off_) return true; return false; }   // #OOMFIX-20261231
+    for (int j = 1; j < max_steps; ++j)
+        if (!capture_step(j, cp, err)) { if (draft_off_) return true; return false; }
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     auto put = [&](int row, int64_t cell) {

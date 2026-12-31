@@ -38,9 +38,17 @@ namespace strata::core {
 
 class NativeHead;
 
+// #OOMFIX-20261230: last-resort graph evictor for the Verifier's window captures (verify.cpp
+// instantiate_evicting).  The single MtpDrafter of the process registers its evictor at construction and
+// removes it at destruction; the Verifier calls mtp_run_oom_evictor() when a graph instantiate fails with
+// cudaErrorMemoryAllocation and no graph of its own is left to free.  Returns the number of graphs freed
+// (0 when no drafter is registered).
+void mtp_set_oom_evictor(int (*fn)());
+int mtp_run_oom_evictor();
+
 class MtpDrafter {
 public:
-    MtpDrafter() = default;
+    MtpDrafter();
     ~MtpDrafter();
     MtpDrafter(const MtpDrafter&) = delete;
     MtpDrafter& operator=(const MtpDrafter&) = delete;
@@ -189,6 +197,13 @@ public:
     SessionState* ple_session() const { return ple_ss_ ? ple_ss_ : ss_; }
     std::function<bool(int, float)> chain_rule_;
     bool coupled() const { return coupled_active_; }
+    /// #OOMFIX-20261230: true once a graph capture failed for lack of VRAM with no graph left to evict: the drafter
+    /// makes no more drafts this session (the decode continues without MTP); a restart tries again.
+    bool draft_off() const { return draft_off_; }
+    /// #OOMFIX-20261230 (last resort): free every cached MTP draft graph on the drafter's own stream, so the
+    /// Verifier's window-graph instantiate can retry with the VRAM.  Called through mtp_run_oom_evictor(); the
+    /// graphs are captured again when used, worst case the session degrades to draft_off_ and decodes without MTP.
+    int evict_graphs_oom();
     /// True when the drafter consumes per-round penalty history (either coupled/probabilistic mode or STRATA_MTP_PENALTY).
     bool needs_draft_history() const { return coupled_active_ || penalty_active_; }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): this request's drafts are SAMPLED from
@@ -292,6 +307,8 @@ private:
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
+    bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err);
+    int evict_all_graphs(cudaStream_t cs);   ///< #OOMFIX-20261230: destroy every cached MTP graph (they are captured again when used)
     cudaGraphExec_t step_exec_[9] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
@@ -337,6 +354,7 @@ private:
     // --pipeline-windows 2 (chain_launch)
     bool stage_source_R(int T, std::string& err);   ///< set_source_R's rows into the bound buffer
     bool force_on_ = false, chain_live_ = false;
+    bool draft_off_ = false;   ///< #OOMFIX-20261230: a capture ran out of VRAM: no more MTP drafts this session
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;

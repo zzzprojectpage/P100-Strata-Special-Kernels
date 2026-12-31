@@ -545,7 +545,9 @@ private:
     /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits, and then (a
     /// single-request window, `keep_t` > 0) the graphs of the other window sizes, largest first (#3702): a window size
     /// whose graph does not fit used to end the engine ("verify: instantiate: out of memory"); a freed size is captured
-    /// again when it is next used.
+    /// again when it is next used.  #OOMFIX-20261230 (last resort): when the current variant's banks hold nothing -
+    /// a fresh variant's first on-demand capture - the other variant/bank's window graphs are freed too, and failing
+    /// that, the MTP draft graphs (mtp_run_oom_evictor); all of them are captured again when used.
     bool instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key, const char* what,
                               std::string& err, int keep_t = -1, unsigned long long flags = 0);
     static std::atomic<uint64_t>& graphs_made_counter() {   // graphs_made(): one count for the process

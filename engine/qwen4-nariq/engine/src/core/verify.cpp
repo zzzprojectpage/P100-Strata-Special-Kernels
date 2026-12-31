@@ -25,6 +25,7 @@
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
+#include "strata/core/mtp.hpp"
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -5334,6 +5335,45 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
         std::fprintf(stderr, "strata verify: no VRAM for the %d-token window graph: freed the graphs of %d other window "
                              "sizes (they are captured again when used; a larger --vram-reserve-mib or "
                              "--vram-reserve-later-mib keeps them)\n", keep_t, freed_sizes);
+    // #OOMFIX-20261230 (last resort): the current variant's banks had nothing left to free - a fresh variant's
+    // first on-demand capture (the zero-doorbell/doorbell flip when an expert leaves VRAM, or a bank captured
+    // only when first needed) - while the graphs of the other variant/bank sit unused.  Free theirs too, largest
+    // size first: each is captured again when its variant runs next, and the capture that OOM'd here gets room.
+    // Skipped while a prelaunched window is pending: its graph may belong to the other variant and be in flight
+    // on the priority stream, which the cs_ sync does not cover (the drop_window_graphs guard, same reason).
+    int freed_other = 0;
+    if (ie == cudaErrorMemoryAllocation && keep_t > 0 && !no_window_eviction_ && prelaunched_ == 0) {
+        const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+        for (int bank = 0; bank < 2 && ie == cudaErrorMemoryAllocation; ++bank) {
+            for (int nr = 0; nr < 2 && ie == cudaErrorMemoryAllocation; ++nr) {
+                if (bank == sel_long_ && (nr != 0) == ar_off_) continue;   // the current variant: emptied above
+                for (int t = top; t >= 1 && ie == cudaErrorMemoryAllocation; --t) {
+                    cudaGraphExec_t& e = nr != 0 ? exec_nr_[bank][t] : exec_[bank][t];
+                    if (e == nullptr) continue;
+                    if (cudaStreamSynchronize(cs_) != cudaSuccess) { (void) cudaGetLastError(); break; }
+                    cudaGraphExecDestroy(e);
+                    e = nullptr;
+                    (nr != 0 ? launched_nr_ : launched_)[bank][t] = false;   // cold first launch again
+                    ++freed_other;
+                    ie = cudaGraphInstantiate(&got, graph, flags);
+                }
+            }
+        }
+    }
+    if (freed_other > 0)
+        std::fprintf(stderr, "strata verify: no VRAM for the %d-token window graph: freed %d window graphs of the "
+                             "other variant/bank (each is captured again when its variant runs)\n", keep_t, freed_other);
+    // Still no VRAM with every window graph gone: free the MTP draft graphs (the drafter's registered evictor;
+    // they are captured again when used, worst case the session degrades to draft_off_ and decodes without MTP).
+    if (ie == cudaErrorMemoryAllocation) {
+        const int freed_mtp = strata::core::mtp_run_oom_evictor();
+        if (freed_mtp > 0) {
+            std::fprintf(stderr, "strata verify: no VRAM for a new graph: freed %d MTP draft graphs (captured "
+                                 "again when used) and retried\n", freed_mtp);
+            (void) cudaGetLastError();
+            ie = cudaGraphInstantiate(&got, graph, flags);
+        }
+    }
     if (ie != cudaSuccess) {
         capture_oom_ = ie == cudaErrorMemoryAllocation;
         if (capture_oom_) (void) cudaGetLastError();

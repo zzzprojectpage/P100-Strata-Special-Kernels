@@ -66,3 +66,14 @@ The session targets were ~200 tok/s decode and ~2000 tok/s prefill. v12 lands at
 ## 5. Provenance
 
 v1–v11 (NariQ bring-up, HFMA2 prefill, pattn, in-place IQ4_NL) were built in earlier sessions on `Niko1221/Strata` branch `qwen4-p100`; v12 (this bundle's delta over v10) implemented the deferred head-pack fix, warp-LUT dequant, 8-stream/region-reuse prefill, the VRAM reclaim enabling chunk 4096, and the config sweeps above. Base commit `c84775f`; see [`BASE-COMMIT.txt`](BASE-COMMIT.txt) and [`CHANGED-FILES.txt`](CHANGED-FILES.txt).
+
+---
+
+## Local patch 2026-12-30 — OOM in MTP graph capture (not upstream)
+
+See PATCH-20261230-oom.md. Summary: `finish_capture` (mtp.cpp) now evicts cached MTP graphs and
+retries on `cudaErrorMemoryAllocation` (verify.cpp #997 pattern), and degrades gracefully
+(`draft_off_`: MTP off for the session, decode continues without drafts) instead of failing the
+request. Config: `--vram-reserve-mib 1025 -> 1536`. Binaries backed up as
+`build-nariq-sm60/strata.pre-oomfix-20261230` (old) / `strata.oomfix-20261230` (new); sources as
+`src/mtp.{cpp,hpp}.pre-oomfix-20261230` (originals, md5-verified) / `.oomfix-20261230` (patched).
